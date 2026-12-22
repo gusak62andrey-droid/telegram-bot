@@ -275,6 +275,22 @@ class Database:
             )
         self.conn.commit()
 
+    def forget_member(self, value: str) -> bool:
+        value = (value or "").strip().lstrip("@")
+        if not value:
+            return False
+        if value.isdigit():
+            cur = self.conn.execute(
+                "DELETE FROM members WHERE user_id=?", (int(value),)
+            )
+        else:
+            cur = self.conn.execute(
+                "DELETE FROM members WHERE username=? COLLATE NOCASE",
+                (normalize_username(value),),
+            )
+        self.conn.commit()
+        return cur.rowcount > 0
+
     def update_member(self, user_id, username, first_name):
         return self.add_member(user_id, username, first_name)
 
@@ -659,7 +675,7 @@ async def cmd_help(message: Message):
         "/reminder_off — выключить напоминания\n"
         "/reminder_status — состояние напоминаний\n"
         "/reminder_time HH:MM — время напоминания (МСК)\n\n"
-        "Дополнительные команды: /excluded, /members, /preview, /status, /test, /help."
+        "Дополнительные команды: /excluded, /members, /forget, /cleanup, /preview, /status, /test, /help."
     )
 
 
@@ -824,6 +840,86 @@ async def cmd_test(message: Message):
     await send_mentions()
 
 
+@dp.message(Command("forget"))
+async def cmd_forget(message: Message, command: CommandObject):
+    if not await admin_only(message):
+        return
+    arg = (command.args or "").strip()
+    if not arg:
+        await message.answer(
+            "Использование: /forget @username\n"
+            "Например: /forget @old_name\n"
+            "Можно указать Telegram ID: /forget 123456789\n\n"
+            "Участник удаляется только из списка упоминаний. "
+            "Если он снова напишет в группу или проголосует, бот добавит его заново с актуальным username."
+        )
+        return
+    removed = db.forget_member(arg)
+    clean = arg.lstrip("@")
+    label = clean if clean.isdigit() else f"@{html.escape(clean)}"
+    if removed:
+        await message.answer(f"{label} удалён(а) из списка упоминаний.")
+    else:
+        await message.answer(f"{label} не найден(а) в списке упоминаний.")
+
+
+@dp.message(Command("cleanup"))
+async def cmd_cleanup(message: Message):
+    if not await admin_only(message):
+        return
+    members = db.list_members()
+    checked = 0
+    removed = 0
+    errors = 0
+    no_id = 0
+    removed_labels = []
+    active_statuses = {
+        ChatMemberStatus.MEMBER,
+        ChatMemberStatus.ADMINISTRATOR,
+        ChatMemberStatus.CREATOR,
+    }
+    for member in members:
+        uid = member["user_id"]
+        if uid is None:
+            no_id += 1
+            continue
+        checked += 1
+        try:
+            chat_member = await bot.get_chat_member(CHAT_ID, uid)
+        except Exception as exc:
+            errors += 1
+            log.warning("Cleanup: cannot check user id=%s: %s", uid, exc)
+            continue
+        status = chat_member.status
+        in_chat = status in active_statuses or (
+            status == ChatMemberStatus.RESTRICTED
+            and bool(getattr(chat_member, "is_member", False))
+        )
+        if not in_chat:
+            db.remove_member(uid)
+            removed += 1
+            label = (
+                f"@{member['username']}"
+                if member["username"]
+                else (member["first_name"] or str(uid))
+            )
+            removed_labels.append(html.escape(label))
+    lines = [
+        "<b>Проверка участников</b>",
+        f"Проверено по Telegram ID: {checked}",
+        f"Удалено (вышли или исключены): {removed}",
+    ]
+    if removed_labels:
+        lines.append(", ".join(removed_labels))
+    lines.append(f"Ошибок проверки: {errors}")
+    if no_id:
+        lines.append(
+            f"Записей без Telegram ID: {no_id} — их проверить нельзя, "
+            "вышедших убери вручную через /forget @username"
+        )
+    await message.answer("\n".join(lines))
+
+
 @dp.message(Command("reminder_on"))
 async def cmd_reminder_on(message: Message):
     if not await admin_only(message):
@@ -943,6 +1039,8 @@ async def main():
         BotCommand(command="edit", description="Изменить или сбросить опрос"),
         BotCommand(command="exclude", description="Не упоминать участника"),
         BotCommand(command="include", description="Снова упоминать участника"),
+        BotCommand(command="forget", description="Убрать участника из списка упоминаний"),
+        BotCommand(command="cleanup", description="Убрать вышедших из списка упоминаний"),
         BotCommand(command="reminder_on", description="Включить напоминания о голосовании"),
         BotCommand(command="reminder_off", description="Выключить напоминания о голосовании"),
         BotCommand(command="reminder_status", description="Показать состояние напоминаний"),
