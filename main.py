@@ -788,10 +788,12 @@ async def cmd_members(message: Message):
         return
     members = db.list_members()
     eligible = [m for m in members if not db.is_excluded(m["username"])]
+    excluded_rows = db.list_excluded()
+    net_members = max(0, len(members) - len(excluded_rows))
     await message.answer(
-        f"Известно участников: <b>{len(members)}</b>\n"
+        f"Известно участников: <b>{len(members)}</b> (<b>{net_members}</b> с учётом исключений)\n"
         f"Будут упомянуты: <b>{len(eligible)}</b>\n"
-        f"Исключены: <b>{len(members)-len(eligible)}</b>\n\n"
+        f"Исключено в списке: <b>{len(excluded_rows)}</b>\n\n"
         "Важно: это список, собранный из начального набора и событий вступления бота. "
         "Telegram не даёт боту выгрузить полный список старых участников."
     )
