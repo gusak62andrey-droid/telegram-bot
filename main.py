@@ -662,20 +662,31 @@ async def cmd_help(message: Message):
         await message.answer("Добавь меня в рабочую супергруппу и выдай права администратора.")
         return
     await message.answer(
-        "<b>Основные команды Империум-бота</b>\n"
+        "<b>Империум-бот: команды</b>\n"
+        "Команды работают в основной группе и только для администраторов.\n\n"
+        "<b>Опрос</b>\n"
         "/now — опубликовать опрос сейчас\n"
-        "/skip — пропустить сегодняшний опрос\n"
+        "/skip — отменить сегодняшний автоматический опрос\n"
         "/edit 3 — изменить следующие 3 опроса\n"
-        "/edit forever — изменить навсегда\n"
-        "/edit reset — вернуть стандартный опрос\n"
-        "/exclude @username — не упоминать человека\n"
-        "/include @username — снова упоминать человека\n\n"
-        "<b>Напоминания о голосовании</b>\n"
+        "/edit forever — изменить опрос навсегда\n"
+        "/edit reset — вернуть стандартный опрос\n\n"
+        "<b>Участники и упоминания</b>\n"
+        "/members — показать размер списка участников\n"
+        "/excluded — показать список исключений\n"
+        "/exclude @username — не упоминать человека (остаётся в списке)\n"
+        "/include @username — снова упоминать человека из исключений\n"
+        "/forget @username или ID — убрать человека из списка упоминаний. Вернётся, если снова напишет в группу или проголосует\n"
+        "/cleanup — проверить участников через Telegram и убрать вышедших из списка\n\n"
+        "<b>Напоминание о голосовании</b>\n"
         "/reminder_on — включить напоминания\n"
         "/reminder_off — выключить напоминания\n"
-        "/reminder_status — состояние напоминаний\n"
-        "/reminder_time HH:MM — время напоминания (МСК)\n\n"
-        "Дополнительные команды: /excluded, /members, /forget, /cleanup, /preview, /status, /test, /help."
+        "/reminder_status — показать состояние и время напоминаний\n"
+        "/reminder_time 17:25 — изменить время напоминания (МСК)\n\n"
+        "<b>Проверка</b>\n"
+        "/preview — показать будущий опрос\n"
+        "/status — показать настройки и расписание\n"
+        "/test — прислать тестовое упоминание участников\n"
+        "/help — эта справка"
     )
 
 
@@ -1047,6 +1058,12 @@ async def main():
         BotCommand(command="reminder_off", description="Выключить напоминания о голосовании"),
         BotCommand(command="reminder_status", description="Показать состояние напоминаний"),
         BotCommand(command="reminder_time", description="Изменить время напоминания (HH:MM)"),
+        BotCommand(command="members", description="Показать размер списка участников"),
+        BotCommand(command="excluded", description="Показать список исключений"),
+        BotCommand(command="preview", description="Показать будущий опрос"),
+        BotCommand(command="status", description="Показать настройки и расписание"),
+        BotCommand(command="test", description="Прислать тестовое упоминание"),
+        BotCommand(command="help", description="Справка по командам"),
     ])
     scheduler = AsyncIOScheduler(timezone=TIMEZONE)
     scheduler.add_job(
