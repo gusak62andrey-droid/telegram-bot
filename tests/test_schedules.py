@@ -340,7 +340,12 @@ def test_build_schedule_report_includes_poll_results_and_filters(use_db):
     assert "Вор" not in text and "Ушедший" not in text
     # Маркер «•» остаётся только у списка графиков.
     assert text.count("•") == 3
-    # В блоке опроса участники сгруппированы по вариантам, внутри — по имени.
+    # В блоке опроса участники сгруппированы по вариантам, внутри — по имени,
+    # и рядом с именем обязательно показан @username (чтобы не путать тёзок).
+    poll_part = text.split("Опрос на 27.12.2026", 1)[1].split("Не проголосовали</b>", 1)[0]
+    assert "Борис (@boris)" in poll_part
+    assert "Безграфиковый (@noschedule)" in poll_part
+    assert "Голосующий &lt;b&gt; (@voter2)" in poll_part
     assert text.index("Буду ровно в 19:00") < text.index("Безграфиковый") < text.index("Не смогу быть")
     # Отдельный блок: активные неисключённые участники, которые не голосовали.
     assert "Не проголосовали</b> — 3:" in text
@@ -434,7 +439,36 @@ def test_build_schedule_report_non_voters_usernames_and_all_voted(use_db):
     db.record_vote("poll-nv", 2103, None, "Без ника", [1])
     text2 = "\n".join(main.build_schedule_report(db, D(2026, 12, 27)))
     assert "Не проголосовали:</b> нет" in text2
-    assert "Молчун (@silent_user)" not in text2
+    non_voters_part2 = text2.split("Не проголосовали:</b>", 1)[1]
+    assert "Молчун (@silent_user)" not in non_voters_part2
+    # А в блоке результатов опроса имя теперь тоже с @username.
+    poll_part2 = text2.split("Опрос на 27.12.2026", 1)[1].split("Не проголосовали:</b>", 1)[0]
+    assert "Молчун (@silent_user)" in poll_part2
+    assert "Без ника (ID 2103)" in poll_part2
+
+
+def test_build_schedule_report_same_name_voter_and_non_voter_and_blocks(use_db):
+    db = use_db
+    db.record_run("2026-12-26", "scheduled", 700, "poll-ilya", ["Буду", "Не буду"])
+    db.register_telegram_user(2201, "ilya_voted", "Илья", None)
+    db.register_telegram_user(2202, "ilya_silent", "Илья", None)
+    db.record_vote("poll-ilya", 2201, "ilya_voted", "Илья", [0])
+
+    text = "\n".join(main.build_schedule_report(db, D(2026, 12, 27)))
+    poll_part = text.split("Опрос на 27.12.2026", 1)[1].split("Не проголосовали</b>", 1)[0]
+    non_voters_part = text.split("Не проголосовали</b>", 1)[1]
+    # Тёзки различаются по @username: проголосовавший только в блоке опроса,
+    # не проголосовавший — только в списке «Не проголосовали».
+    assert "Илья (@ilya_voted)" in poll_part
+    assert "Илья (@ilya_silent)" not in poll_part
+    assert "Илья (@ilya_silent)" in non_voters_part
+    assert "Илья (@ilya_voted)" not in non_voters_part
+    # Отчёт разделён на визуальные блоки с заголовками и разделителями.
+    assert main.REPORT_DIVIDER in text
+    assert "👥 <b>Участники</b>" in text
+    assert "📈 <b>Опрос на 27.12.2026</b>" in text
+    assert "🙋 <b>Не проголосовали</b>" in text
+    assert "🕒 Часовой пояс: Europe/Moscow (МСК)." in text
 
 
 # ---------------------------------------------------------------------------

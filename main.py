@@ -436,6 +436,27 @@ def format_member_name(
     return "Неизвестный участник"
 
 
+def format_report_member_name(
+    first_name: Optional[str],
+    last_name: Optional[str] = None,
+    username: Optional[str] = None,
+    user_id: Optional[int] = None,
+) -> str:
+    """Имя для отчёта: всегда с @username, а без username — с Telegram ID."""
+    label = format_member_name(
+        first_name,
+        last_name,
+        username,
+        user_id,
+        with_username=True,
+    )
+    if username:
+        return label
+    if user_id is not None and label and f"ID {user_id}" not in label:
+        return f"{label} (ID {user_id})"
+    return label
+
+
 def _row_get(row: Any, key: str, default=None):
     if row is None:
         return default
@@ -2758,19 +2779,22 @@ def _non_voter_members(db_obj: Database, voted_ids: set) -> list[Any]:
     return non_voters
 
 
+REPORT_DIVIDER = "━━━━━━━━━━━━━━━━━━━━"
+
+
 def _append_non_voters_block(lines: list[str], non_voters: list[Any]) -> list[str]:
     lines.append("")
+    lines.append(REPORT_DIVIDER)
     if not non_voters:
-        lines.append("<b>Не проголосовали:</b> нет — все активные участники уже проголосовали.")
+        lines.append("✅ <b>Не проголосовали:</b> нет — все активные участники уже проголосовали.")
         return lines
-    lines.append(f"<b>Не проголосовали</b> — {len(non_voters)}:")
+    lines.append(f"🙋 <b>Не проголосовали</b> — {len(non_voters)}:")
     for member in non_voters:
-        name = format_member_name(
+        name = format_report_member_name(
             member["first_name"],
             member["last_name"],
             member["username"],
             member["user_id"],
-            with_username=True,
         )
         lines.append(f"— {html.escape(name)}")
     return lines
@@ -2790,7 +2814,11 @@ def _build_poll_report_lines(db_obj: Database, target_date: date) -> list[str]:
     kind = _row_get(run, "kind")
     poll_id = _row_get(run, "poll_id")
     if run is None or kind == "skipped" or not poll_id:
-        return [f"{header} — опрос на эту дату не найден."]
+        return [
+            "",
+            REPORT_DIVIDER,
+            f"📈 {header} — опрос на эту дату не найден.",
+        ]
 
     options = _poll_options_for_run(db_obj, run)
     vote_rows = db_obj.get_poll_votes_with_members(poll_id)
@@ -2817,7 +2845,7 @@ def _build_poll_report_lines(db_obj: Database, target_date: date) -> list[str]:
         first_name = (row["first_name"] if member_exists else None) or row["vote_first_name"]
         last_name = row["last_name"] if member_exists else None
         username = member_username or vote_username
-        name = format_member_name(first_name, last_name, username, uid)
+        name = format_report_member_name(first_name, last_name, username, uid)
         option_index = _vote_option_index(row["option_ids"])
         if option_index is None:
             key: Any = ("none",)
@@ -2836,20 +2864,32 @@ def _build_poll_report_lines(db_obj: Database, target_date: date) -> list[str]:
         eligible_count += 1
 
     if total == 0:
-        lines = [f"{header} — голосов пока нет."]
+        lines = [
+            "",
+            REPORT_DIVIDER,
+            f"📈 {header} — голосов пока нет.",
+        ]
         return _append_non_voters_block(lines, non_voters)
     if eligible_count == 0:
         lines = [
-            f"{header} — проголосовали: 0 из {total} "
-            "(все проголосовавшие исключены или неактивны)."
+            "",
+            REPORT_DIVIDER,
+            f"📈 {header} — проголосовали: 0 из {total} "
+            "(все проголосовавшие исключены или неактивны).",
         ]
         return _append_non_voters_block(lines, non_voters)
     if eligible_count == total:
-        lines = [f"{header} — проголосовали: {total}:"]
+        lines = [
+            "",
+            REPORT_DIVIDER,
+            f"📈 {header} — проголосовали: {total}:",
+        ]
     else:
         lines = [
-            f"{header} — проголосовали: {eligible_count} из {total} "
-            "(исключённые и неактивные не показаны):"
+            "",
+            REPORT_DIVIDER,
+            f"📈 {header} — проголосовали: {eligible_count} из {total}",
+            "<i>(исключённые и неактивные не показаны)</i>",
         ]
     lines.append("")
     ordered_groups = sorted(groups.values(), key=lambda g: g["sort"])
@@ -2857,9 +2897,9 @@ def _build_poll_report_lines(db_obj: Database, target_date: date) -> list[str]:
         if group_index:
             lines.append("")
         voters = sorted(group["voters"], key=lambda v: (v[0], v[1]))
-        lines.append(f"<b>{html.escape(group['label'])}</b> — {len(voters)}:")
+        lines.append(f"<b>🔹 {html.escape(group['label'])}</b> — {len(voters)}")
         for _, _, name in voters:
-            lines.append(f"— {html.escape(name)}")
+            lines.append(f"   — {html.escape(name)}")
     return _append_non_voters_block(lines, non_voters)
 
 
@@ -2907,9 +2947,16 @@ def build_schedule_report(db_obj: Database, target_date: date) -> list[str]:
             r["user_id"],
         )
     )
-    title = f"<b>График участников</b>\nНа {format_date_ru(target_date)} (МСК)"
-    footer = "Часовой пояс: Europe/Moscow (МСК)."
-    lines: list[str] = ["<b>Участники:</b>"]
+    title = (
+        "📊 <b>График участников</b>\n"
+        f"🗓 <b>На {format_date_ru(target_date)} (МСК)</b>"
+    )
+    footer = "🕒 Часовой пояс: Europe/Moscow (МСК)."
+    lines: list[str] = [
+        REPORT_DIVIDER,
+        f"👥 <b>Участники</b> — {len(items)}",
+        REPORT_DIVIDER,
+    ]
     if not items:
         lines.append("Нет участников с графиком на эту дату.")
     else:
@@ -2931,7 +2978,6 @@ def build_schedule_report(db_obj: Database, target_date: date) -> list[str]:
             else:
                 line += f" — будет сидеть полный график до {until} (т.к. не написал причину)"
             lines.append(line)
-    lines.append("")
     lines.extend(_build_poll_report_lines(db_obj, target_date))
     return _pack_report_chunks(title, lines, footer)
 
