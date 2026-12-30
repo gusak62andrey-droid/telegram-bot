@@ -794,10 +794,16 @@ async def test_schedule_report_command_dates_and_rule(use_db, monkeypatch):
     assert len(reports) == 1
     report = reports[0]["text"]
     assert f"На {fmt(t)} (МСК)" in report
-    assert "Алина" in report and "до 22:00" in report and "причина: школа" in report
-    assert "Богдан" in report and "до 23:00" in report
+    participants_part = report.split("Без графика", 1)[0]
+    no_schedule_part = report.split("Без графика", 1)[1].split("Опрос на", 1)[0]
+    assert "Алина" in participants_part and "до 22:00" in participants_part and "причина: школа" in participants_part
+    assert "Богдан" in participants_part and "до 23:00" in participants_part
     assert "Вор" not in report and "Ушедший" not in report
-    assert "Безграфиковый" not in report and "Завтрашний" not in report
+    # Активные участники без графика на дату попадают в отдельный блок «Без графика»,
+    # но не в список участников с графиком.
+    assert "Безграфиковый" not in participants_part and "Завтрашний" not in participants_part
+    assert "Безграфиковый (@nosched)" in no_schedule_part
+    assert "Завтрашний (@zavtr)" in no_schedule_part
     assert "отправлен в отчётную группу" in msg.last_text
     # Отчёт ушёл только в отчётную группу, не в основную.
     assert fake.sent_messages(CHAT_ID) == []
@@ -812,8 +818,12 @@ async def test_schedule_report_command_dates_and_rule(use_db, monkeypatch):
     assert len(reports2) == 2
     report2 = reports2[1]["text"]
     assert f"На {fmt(tomorrow)} (МСК)" in report2
-    assert "Алина" in report2 and "до 21:00" in report2 and "Завтрашний" in report2
-    assert "Богдан" not in report2 and "Вор" not in report2
+    participants_part2 = report2.split("Без графика", 1)[0]
+    no_schedule_part2 = report2.split("Без графика", 1)[1].split("Опрос на", 1)[0]
+    assert "Алина" in participants_part2 and "до 21:00" in participants_part2 and "Завтрашний" in participants_part2
+    assert "Богдан" not in participants_part2 and "Вор" not in participants_part2
+    assert "Богдан (@bogdan)" in no_schedule_part2
+    assert "Безграфиковый (@nosched)" in no_schedule_part2
 
     # Конкретная дата.
     msg3, cmd3 = _admin_msg(args=fmt(tomorrow))

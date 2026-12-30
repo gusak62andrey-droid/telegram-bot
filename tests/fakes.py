@@ -152,6 +152,27 @@ class FakeBot:
             poll=SimpleNamespace(id=self.poll_id),
         )
 
+    async def send_document(self, chat_id, document, caption=None, **kwargs):
+        self.calls.append(
+            {
+                "method": "send_document",
+                "chat_id": chat_id,
+                "document": document,
+                "filename": getattr(document, "filename", None),
+                "data": getattr(document, "data", None),
+                "caption": caption,
+                **kwargs,
+            }
+        )
+        await self._maybe_raise(chat_id)
+        return SimpleNamespace(message_id=len(self.calls))
+
+    def sent_documents(self, chat_id=None):
+        result = [c for c in self.calls if c["method"] == "send_document"]
+        if chat_id is not None:
+            result = [c for c in result if c["chat_id"] == chat_id]
+        return result
+
     async def get_chat_member(self, chat_id, user_id):
         outcome = self.chat_members.get((chat_id, user_id))
         if isinstance(outcome, BaseException):

@@ -1,11 +1,14 @@
 import asyncio
+import csv
 import html
+import io
 import json
 import logging
 import os
 import re
 import sqlite3
 import uuid
+from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -22,6 +25,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
     BotCommand,
+    BufferedInputFile,
     CallbackQuery,
     ChatMemberUpdated,
     ErrorEvent,
@@ -73,6 +77,8 @@ POLL_HOUR = int(os.getenv("POLL_HOUR", "17"))
 POLL_MINUTE = int(os.getenv("POLL_MINUTE", "0"))
 REMINDER_HOUR_DEFAULT = int(os.getenv("REMINDER_HOUR", "17"))
 REMINDER_MINUTE_DEFAULT = int(os.getenv("REMINDER_MINUTE", "25"))
+REPORT_HOUR_DEFAULT = 16
+REPORT_MINUTE_DEFAULT = 30
 MENTION_CHUNK_LIMIT = 3500
 BACKUP_HOUR = 4
 BACKUP_MINUTE = 0
@@ -82,7 +88,7 @@ except ValueError:
     BACKUP_KEEP = 14
 PURGE_CONFIRM_TTL_SECONDS = 15 * 60
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 MAX_DURATION_DAYS = 365
 MAX_AHEAD_DAYS = 366
 MAX_REASON_LEN = 200
@@ -263,6 +269,14 @@ GROUP_HELP_TEXT = (
     "/schedule_report — отчёт по графикам и опросу на сегодня (в отчётную группу)\n"
     "/schedule_report завтра — отчёт на завтра\n"
     "/schedule_report 28.12.2026 — отчёт на конкретную дату\n"
+    "/schedule_remind [дата] — напомнить в ЛС тем, у кого нет графика (по умолчанию на завтра; повторно в тот же день не шлёт)\n"
+    "/report_on — включить ежедневный автоотчёт на завтра в отчётную группу\n"
+    "/report_off — выключить автоотчёт\n"
+    "/report_time 16:30 — время автоотчёта на завтра (МСК)\n"
+    "/report_status — состояние автоотчёта\n"
+    "/stats [N] — статистика голосов, пропусков и активности\n"
+    "/export votes — CSV с голосами и пропусками\n"
+    "/export report [дата] — CSV с данными отчёта\n"
     "/history — последние события журнала\n"
     "/history @username или ID — история участника\n\n"
     "<b>Участники</b>\n"
@@ -757,6 +771,24 @@ def parse_report_date(raw: str, today: Optional[date] = None) -> tuple[Optional[
     return None, "Не удалось понять дату.\n\n" + usage
 
 
+def parse_remind_date(raw: str, today: Optional[date] = None) -> tuple[Optional[date], Optional[str]]:
+    """Дата для /schedule_remind: без аргумента — завтра, иначе как у отчёта."""
+    today = today or today_msk()
+    if not (raw or "").strip():
+        return today + timedelta(days=1), None
+    target, error = parse_report_date(raw, today=today)
+    if not error:
+        return target, None
+    first_line = error.split("\n\n", 1)[0]
+    usage = (
+        "Использование:\n"
+        "/schedule_remind — на завтра\n"
+        "/schedule_remind сегодня — на сегодня\n"
+        "/schedule_remind 28.12.2026 — на конкретную дату"
+    )
+    return None, f"{first_line}\n\n{usage}"
+
+
 # ---------------------------------------------------------------------------
 # База данных
 # ---------------------------------------------------------------------------
@@ -941,6 +973,15 @@ class Database:
                 )
             """)
             self.conn.execute("""
+                CREATE TABLE IF NOT EXISTS schedule_reminders (
+                    user_id INTEGER NOT NULL,
+                    target_date TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'sending',
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (user_id, target_date)
+                )
+            """)
+            self.conn.execute("""
                 CREATE TABLE IF NOT EXISTS action_history (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     user_id INTEGER,
@@ -1050,6 +1091,13 @@ class Database:
             self.set_setting(
                 "reminder_time",
                 f"{REMINDER_HOUR_DEFAULT:02d}:{REMINDER_MINUTE_DEFAULT:02d}",
+            )
+        if self.get_setting("report_enabled") is None:
+            self.set_setting("report_enabled", "0")
+        if self.get_setting("report_time") is None:
+            self.set_setting(
+                "report_time",
+                f"{REPORT_HOUR_DEFAULT:02d}:{REPORT_MINUTE_DEFAULT:02d}",
             )
 
     # ----- участники -------------------------------------------------------
@@ -1372,6 +1420,12 @@ class Database:
     def list_members(self):
         return self.conn.execute(
             "SELECT * FROM members WHERE active=1 ORDER BY COALESCE(username, first_name)"
+        ).fetchall()
+
+    def list_all_members(self):
+        return self.conn.execute(
+            "SELECT * FROM members ORDER BY "
+            "COALESCE(NULLIF(TRIM(first_name), ''), NULLIF(TRIM(last_name), ''), username, ''), id"
         ).fetchall()
 
     def list_inactive_members(self):
@@ -1721,9 +1775,9 @@ class Database:
         """Безвозвратно удаляет все сохранённые данные о человеке.
 
         Ищет по Telegram ID и/или username во всех таблицах: members, exclusions,
-        excluded, schedules, schedule_history, schedule_expiry_state, action_history,
-        poll_votes. В журнал действий запись не добавляется, чтобы не оставлять
-        упоминаний об удалённом человеке.
+        excluded, schedules, schedule_history, schedule_expiry_state,
+        schedule_reminders, action_history, poll_votes. В журнал действий запись
+        не добавляется, чтобы не оставлять упоминаний об удалённом человеке.
         """
         uname = normalize_username(username) if username else None
         if user_id is None and not uname:
@@ -1808,7 +1862,12 @@ class Database:
             deleted: dict[str, int] = {}
 
             # Таблицы, где человек хранится только по Telegram ID.
-            for table in ("schedules", "schedule_history", "schedule_expiry_state"):
+            for table in (
+                "schedules",
+                "schedule_history",
+                "schedule_expiry_state",
+                "schedule_reminders",
+            ):
                 if id_list:
                     cur = self.conn.execute(
                         f"DELETE FROM {table} WHERE user_id IN ({id_ph})", id_list
@@ -1913,6 +1972,14 @@ class Database:
         parsed = parse_hhmm(raw) if raw else None
         return parsed or (REMINDER_HOUR_DEFAULT, REMINDER_MINUTE_DEFAULT)
 
+    def report_enabled(self) -> bool:
+        return (self.get_setting("report_enabled") or "0") == "1"
+
+    def get_report_time(self):
+        raw = self.get_setting("report_time")
+        parsed = parse_hhmm(raw) if raw else None
+        return parsed or (REPORT_HOUR_DEFAULT, REPORT_MINUTE_DEFAULT)
+
     def set_template(self, question, options, remaining=None):
         data = {"question": question, "options": options, "remaining": remaining}
         self.set_setting("template", json.dumps(data, ensure_ascii=False))
@@ -1950,6 +2017,96 @@ class Database:
         return self.conn.execute(
             "SELECT * FROM daily_runs WHERE date=?", (date_key,)
         ).fetchone()
+
+    def list_poll_runs(self):
+        """Все реально опубликованные опросы (без пропусков) по возрастанию даты."""
+        return self.conn.execute(
+            "SELECT * FROM daily_runs WHERE kind <> 'skipped' "
+            "AND poll_id IS NOT NULL AND poll_id <> '' ORDER BY date"
+        ).fetchall()
+
+    def get_all_poll_votes(self):
+        return self.conn.execute(
+            "SELECT * FROM poll_votes ORDER BY poll_id, voted_at, user_id"
+        ).fetchall()
+
+    def get_member_activity_map(self) -> dict[int, str]:
+        """Последняя известная активность участника: голос, график или действие."""
+        rows = self.conn.execute(
+            """
+            SELECT user_id, MAX(ts) AS last_ts FROM (
+                SELECT user_id, voted_at AS ts FROM poll_votes WHERE user_id IS NOT NULL
+                UNION ALL
+                SELECT user_id, created_at AS ts FROM action_history WHERE user_id IS NOT NULL
+                UNION ALL
+                SELECT user_id, updated_at AS ts FROM schedules WHERE user_id IS NOT NULL
+            )
+            GROUP BY user_id
+            """
+        ).fetchall()
+        return {int(row["user_id"]): row["last_ts"] for row in rows if row["last_ts"]}
+
+    def get_schedule_day_counts(self) -> dict[int, int]:
+        rows = self.conn.execute(
+            "SELECT user_id, COUNT(*) AS cnt FROM schedules GROUP BY user_id"
+        ).fetchall()
+        return {int(row["user_id"]): int(row["cnt"]) for row in rows}
+
+    # ----- напоминания участникам без графика -------------------------------
+
+    def claim_schedule_reminder(
+        self,
+        user_id: int,
+        target_date: str,
+        now: Optional[datetime] = None,
+    ) -> bool:
+        """Атомарно занимает отправку напоминания о графике на дату.
+
+        Повторно напоминать в тот же день не даём: статусы sent/blocked
+        блокируют повтор. После временной ошибки (failed) или зависшей
+        отправки старше 10 минут можно попробовать снова.
+        """
+        now_dt = now or now_msk()
+        now_str = now_dt.isoformat(timespec="seconds")
+        stale_before = (now_dt - timedelta(minutes=10)).isoformat(timespec="seconds")
+        with self.conn:
+            cur = self.conn.execute(
+                """
+                INSERT INTO schedule_reminders(user_id, target_date, status, updated_at)
+                VALUES (?, ?, 'sending', ?)
+                ON CONFLICT(user_id, target_date) DO UPDATE SET
+                    status = 'sending',
+                    updated_at = excluded.updated_at
+                WHERE schedule_reminders.status = 'failed'
+                   OR (schedule_reminders.status = 'sending'
+                       AND schedule_reminders.updated_at < ?)
+                """,
+                (user_id, target_date, now_str, stale_before),
+            )
+            return cur.rowcount == 1
+
+    def finish_schedule_reminder(
+        self,
+        user_id: int,
+        target_date: str,
+        status: str,
+        now: Optional[datetime] = None,
+    ):
+        now_str = (now or now_msk()).isoformat(timespec="seconds")
+        with self.conn:
+            self.conn.execute(
+                "UPDATE schedule_reminders SET status=?, updated_at=? "
+                "WHERE user_id=? AND target_date=?",
+                (status, now_str, user_id, target_date),
+            )
+
+    def release_schedule_reminder(self, user_id: int, target_date: str):
+        with self.conn:
+            self.conn.execute(
+                "UPDATE schedule_reminders SET status='failed' "
+                "WHERE user_id=? AND target_date=? AND status='sending'",
+                (user_id, target_date),
+            )
 
     def record_vote(self, poll_id, user_id, username, first_name, option_ids):
         with self.conn:
@@ -2782,6 +2939,82 @@ def _non_voter_members(db_obj: Database, voted_ids: set) -> list[Any]:
 REPORT_DIVIDER = "━━━━━━━━━━━━━━━━━━━━"
 
 
+def _vote_option_label(raw: Any, options: list[str]) -> tuple[Optional[int], str]:
+    """Возвращает (индекс варианта, подпись) для сохранённого ответа опроса."""
+    index = _vote_option_index(raw)
+    if index is None:
+        return None, "Вариант не указан"
+    if 0 <= index < len(options):
+        return index, options[index]
+    return index, f"Вариант {index + 1}"
+
+
+def _scheduled_report_rows(db_obj: Database, target_date: date) -> list[Any]:
+    """Активные неисключённые участники с графиком на дату, как в отчёте."""
+    rows = db_obj.get_schedule_rows_for_date(target_date.isoformat())
+    items = []
+    for row in rows:
+        if not row["member_active"]:
+            continue
+        if db_obj.is_excluded(row["user_id"], row["username"]):
+            continue
+        items.append(row)
+    items.sort(
+        key=lambda r: (
+            r["until_time"],
+            (r["first_name"] or r["last_name"] or r["username"] or "").lower(),
+            r["user_id"],
+        )
+    )
+    return items
+
+
+def _no_schedule_members(db_obj: Database, target_date: date) -> list[Any]:
+    """Активные неисключённые участники с Telegram ID без графика на дату."""
+    rows = db_obj.get_schedule_rows_for_date(target_date.isoformat())
+    scheduled_ids = {row["user_id"] for row in rows if row["user_id"] is not None}
+    members: list[Any] = []
+    for member in db_obj.list_members():
+        uid = member["user_id"]
+        if uid is None:
+            continue
+        if db_obj.is_excluded(uid, member["username"]):
+            continue
+        if uid in scheduled_ids:
+            continue
+        members.append(member)
+    members.sort(
+        key=lambda m: (
+            (m["first_name"] or m["last_name"] or m["username"] or "").lower(),
+            m["user_id"] or 0,
+        )
+    )
+    return members
+
+
+def _append_no_schedule_block(
+    lines: list[str], no_schedule: list[Any], target_date: date
+) -> list[str]:
+    lines.append("")
+    lines.append(REPORT_DIVIDER)
+    if not no_schedule:
+        lines.append(
+            "✅ <b>Без графика:</b> нет — у всех активных участников есть график "
+            f"на {format_date_ru(target_date)}."
+        )
+        return lines
+    lines.append(f"📭 <b>Без графика</b> на {format_date_ru(target_date)} — {len(no_schedule)}:")
+    for member in no_schedule:
+        name = format_report_member_name(
+            member["first_name"],
+            member["last_name"],
+            member["username"],
+            member["user_id"],
+        )
+        lines.append(f"— {html.escape(name)}")
+    return lines
+
+
 def _append_non_voters_block(lines: list[str], non_voters: list[Any]) -> list[str]:
     lines.append("")
     lines.append(REPORT_DIVIDER)
@@ -2932,21 +3165,8 @@ def build_schedule_report(db_obj: Database, target_date: date) -> list[str]:
     не исключённые участники, проголосовавшие в опросе, опубликованном накануне
     (опрос всегда публикуется на следующую дату).
     """
-    rows = db_obj.get_schedule_rows_for_date(target_date.isoformat())
-    items = []
-    for row in rows:
-        if not row["member_active"]:
-            continue
-        if db_obj.is_excluded(row["user_id"], row["username"]):
-            continue
-        items.append(row)
-    items.sort(
-        key=lambda r: (
-            r["until_time"],
-            (r["first_name"] or r["last_name"] or r["username"] or "").lower(),
-            r["user_id"],
-        )
-    )
+    items = _scheduled_report_rows(db_obj, target_date)
+    no_schedule = _no_schedule_members(db_obj, target_date)
     title = (
         "📊 <b>График участников</b>\n"
         f"🗓 <b>На {format_date_ru(target_date)} (МСК)</b>"
@@ -2978,8 +3198,427 @@ def build_schedule_report(db_obj: Database, target_date: date) -> list[str]:
             else:
                 line += f" — будет сидеть полный график до {until} (т.к. не написал причину)"
             lines.append(line)
+    lines = _append_no_schedule_block(lines, no_schedule, target_date)
     lines.extend(_build_poll_report_lines(db_obj, target_date))
     return _pack_report_chunks(title, lines, footer)
+
+
+# ---------------------------------------------------------------------------
+# Статистика и CSV-выгрузки
+# ---------------------------------------------------------------------------
+
+STATS_USAGE = (
+    "Использование:\n"
+    "/stats — статистика по всем опросам\n"
+    "/stats 10 — статистика по последним 10 опросам (от 1 до 1000)"
+)
+
+
+def parse_stats_limit(raw: str) -> tuple[Optional[int], Optional[str]]:
+    value = (raw or "").strip()
+    if not value:
+        return None, None
+    if not value.isdigit():
+        return None, STATS_USAGE
+    limit = int(value)
+    if not 1 <= limit <= 1000:
+        return None, STATS_USAGE
+    return limit, None
+
+
+def _vote_percent(part: int, total: int) -> float:
+    if total <= 0:
+        return 0.0
+    return part * 100.0 / total
+
+
+def collect_poll_statistics(db_obj: Database, last_polls: Optional[int] = None) -> dict:
+    """Собирает статистику по активным неисключённым участникам и опросам."""
+    runs = list(db_obj.list_poll_runs())
+    if last_polls is not None:
+        runs = runs[-last_polls:]
+    poll_ids = [run["poll_id"] for run in runs]
+    options_by_poll = {
+        run["poll_id"]: _poll_options_for_run(db_obj, run) for run in runs
+    }
+
+    votes_lookup: dict[tuple[str, int], Any] = {}
+    for vote in db_obj.get_all_poll_votes():
+        votes_lookup[(vote["poll_id"], int(vote["user_id"]))] = vote
+
+    members = []
+    for member in db_obj.list_members():
+        uid = member["user_id"]
+        if uid is None:
+            continue
+        if db_obj.is_excluded(uid, member["username"]):
+            continue
+        members.append(member)
+
+    activity_map = db_obj.get_member_activity_map()
+    schedule_counts = db_obj.get_schedule_day_counts()
+    option_counts: Counter[str] = Counter()
+    member_stats: list[dict] = []
+    total_votes = 0
+
+    for member in members:
+        uid = int(member["user_id"])
+        vote_count = 0
+        misses = 0
+        favorite_counts: Counter[str] = Counter()
+        for poll_id in poll_ids:
+            vote = votes_lookup.get((poll_id, uid))
+            if vote is None:
+                misses += 1
+                continue
+            vote_count += 1
+            label = _vote_option_label(vote["option_ids"], options_by_poll.get(poll_id, []))[1]
+            favorite_counts[label] += 1
+            option_counts[label] += 1
+        total_votes += vote_count
+        favorite = None
+        favorite_count = 0
+        if favorite_counts:
+            favorite, favorite_count = sorted(
+                favorite_counts.items(), key=lambda item: (-item[1], item[0].lower())
+            )[0]
+        member_stats.append(
+            {
+                "user_id": uid,
+                "first_name": member["first_name"],
+                "last_name": member["last_name"],
+                "username": member["username"],
+                "votes": vote_count,
+                "misses": misses,
+                "favorite": favorite,
+                "favorite_count": favorite_count,
+                "schedule_days": schedule_counts.get(uid, 0),
+                "last_activity": activity_map.get(uid),
+            }
+        )
+
+    member_stats.sort(
+        key=lambda item: (
+            -item["votes"],
+            (item["first_name"] or item["last_name"] or item["username"] or "").lower(),
+            item["user_id"],
+        )
+    )
+    return {
+        "poll_count": len(poll_ids),
+        "eligible_count": len(members),
+        "total_possible": len(members) * len(poll_ids),
+        "total_votes": total_votes,
+        "last_polls": last_polls,
+        "option_counts": sorted(
+            option_counts.items(), key=lambda item: (-item[1], item[0].lower())
+        ),
+        "members": member_stats,
+    }
+
+
+def build_statistics_text(
+    db_obj: Database, last_polls: Optional[int] = None
+) -> list[str]:
+    stats = collect_poll_statistics(db_obj, last_polls)
+    poll_count = stats["poll_count"]
+    total_votes = stats["total_votes"]
+    total_possible = stats["total_possible"]
+    period = "все опросы" if last_polls is None else f"последние {last_polls} опрос(ов)"
+    lines = [
+        "📊 <b>Статистика опросов</b>",
+        f"Период: {period}",
+        f"Активных участников (не исключено): <b>{stats['eligible_count']}</b>",
+        f"Опросов учтено: <b>{poll_count}</b>",
+        (
+            f"Голосов: <b>{total_votes}</b> из {total_possible} "
+            f"({_vote_percent(total_votes, total_possible):.0f}%)"
+        ),
+        "<i>Учитываются только активные неисключённые участники.</i>",
+    ]
+    if poll_count == 0:
+        lines += ["", "Опубликованных опросов пока нет."]
+    else:
+        lines.append("")
+        lines.append("<b>Как голосуют</b>")
+        if stats["option_counts"]:
+            for label, count in stats["option_counts"]:
+                share = _vote_percent(count, total_votes)
+                lines.append(
+                    f"• {html.escape(label)} — <b>{count}</b> ({share:.0f}%)"
+                )
+        else:
+            lines.append("• Пока нет ни одного голоса.")
+
+    header = "\n".join(lines)
+    if not stats["members"]:
+        if poll_count > 0:
+            header += "\n\nАктивных участников с Telegram ID для расчёта активности нет."
+        return [header]
+
+    member_lines: list[str] = []
+    for item in stats["members"]:
+        name = format_report_member_name(
+            item["first_name"],
+            item["last_name"],
+            item["username"],
+            item["user_id"],
+        )
+        rate = _vote_percent(item["votes"], poll_count)
+        favorite = (
+            f"«{html.escape(item['favorite'])}» ({item['favorite_count']})"
+            if item["favorite"]
+            else "—"
+        )
+        member_lines.append(
+            f"• {html.escape(name)} — голосов <b>{item['votes']}/{poll_count}</b> "
+            f"({rate:.0f}%), пропусков {item['misses']}; чаще: {favorite}; "
+            f"дней графика: {item['schedule_days']}; "
+            f"посл. активность: {html.escape(format_timestamp(item['last_activity']))}"
+        )
+    chunks = chunk_message_lines(
+        "👥 <b>Активность участников</b>\n"
+        "<i>голоса / пропуски / любимый ответ / график / последняя активность</i>",
+        member_lines,
+    )
+    return [header] + chunks
+
+
+def _csv_cell(value: Any) -> str:
+    text = "" if value is None else str(value)
+    # Защита от формул Excel для текстовых ячеек, введённых пользователями.
+    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+        text = "'" + text
+    return text
+
+
+def _make_csv_bytes(header: list[str], rows: list[list[Any]]) -> bytes:
+    buffer = io.StringIO(newline="")
+    writer = csv.writer(buffer, delimiter=";", lineterminator="\r\n")
+    writer.writerow([_csv_cell(value) for value in header])
+    for row in rows:
+        writer.writerow([_csv_cell(value) for value in row])
+    return ("\ufeff" + buffer.getvalue()).encode("utf-8")
+
+
+def _plain_member_name(
+    first_name: Optional[str], last_name: Optional[str] = None
+) -> str:
+    return " ".join(
+        part for part in [(first_name or "").strip(), (last_name or "").strip()] if part
+    ).strip()
+
+
+def build_votes_csv(db_obj: Database) -> bytes:
+    """CSV: все голоса и пропуски по всем опубликованным опросам."""
+    header = [
+        "Дата опроса",
+        "Дата сбора",
+        "Poll ID",
+        "Статус",
+        "User ID",
+        "Имя",
+        "Username",
+        "Вариант №",
+        "Вариант",
+        "Время голоса",
+        "Активен",
+        "Исключён",
+    ]
+    rows: list[list[Any]] = []
+    runs = list(db_obj.list_poll_runs())
+    members = list(db_obj.list_all_members())
+
+    for run in runs:
+        try:
+            run_date = date.fromisoformat(run["date"])
+        except (TypeError, ValueError):
+            continue
+        target_date = run_date + timedelta(days=1)
+        options = _poll_options_for_run(db_obj, run)
+        vote_rows = db_obj.get_poll_votes_with_members(run["poll_id"])
+        voted_ids: set[int] = set()
+        for vote_row in vote_rows:
+            uid = int(vote_row["user_id"])
+            voted_ids.add(uid)
+            member_exists = vote_row["member_user_id"] is not None
+            member_username = vote_row["username"]
+            vote_username = vote_row["vote_username"]
+            first_name = (vote_row["first_name"] if member_exists else None) or vote_row["vote_first_name"]
+            last_name = vote_row["last_name"] if member_exists else None
+            username = member_username or vote_username
+            option_index, option_label = _vote_option_label(vote_row["option_ids"], options)
+            excluded = bool(db_obj.is_excluded(uid, member_username))
+            if (
+                vote_username
+                and normalize_username(vote_username) != normalize_username(member_username)
+                and db_obj.is_excluded(uid, vote_username)
+            ):
+                excluded = True
+            rows.append(
+                [
+                    format_date_ru(run_date),
+                    format_date_ru(target_date),
+                    run["poll_id"],
+                    "Проголосовал",
+                    uid,
+                    _plain_member_name(first_name, last_name),
+                    normalize_username(username),
+                    (option_index + 1) if option_index is not None else "",
+                    option_label,
+                    format_timestamp(vote_row["voted_at"]),
+                    "да" if (member_exists and vote_row["member_active"]) else "нет",
+                    "да" if excluded else "нет",
+                ]
+            )
+
+        for member in members:
+            uid = member["user_id"]
+            if uid is None or int(uid) in voted_ids:
+                continue
+            excluded = db_obj.is_excluded(uid, member["username"])
+            rows.append(
+                [
+                    format_date_ru(run_date),
+                    format_date_ru(target_date),
+                    run["poll_id"],
+                    "Не проголосовал",
+                    uid,
+                    _plain_member_name(member["first_name"], member["last_name"]),
+                    normalize_username(member["username"]),
+                    "",
+                    "",
+                    "",
+                    "да" if member["active"] else "нет",
+                    "да" if excluded else "нет",
+                ]
+            )
+
+    return _make_csv_bytes(header, rows)
+
+
+def build_report_csv(db_obj: Database, target_date: date) -> bytes:
+    """CSV с данными отчёта на дату: графики, без графика, опрос, не проголосовали."""
+    header = [
+        "Дата отчёта",
+        "Блок",
+        "Имя",
+        "Username",
+        "User ID",
+        "Время",
+        "Причина",
+        "Вариант",
+        "Время голоса",
+        "Discord",
+    ]
+    report_date = format_date_ru(target_date)
+    rows: list[list[Any]] = []
+
+    for row in _scheduled_report_rows(db_obj, target_date):
+        rows.append(
+            [
+                report_date,
+                "График",
+                _plain_member_name(row["first_name"], row["last_name"]),
+                normalize_username(row["username"]),
+                row["user_id"],
+                f"до {row['until_time']}",
+                row["reason"] or "",
+                "",
+                "",
+                row["discord_nickname"] or "",
+            ]
+        )
+
+    for member in _no_schedule_members(db_obj, target_date):
+        rows.append(
+            [
+                report_date,
+                "Без графика",
+                _plain_member_name(member["first_name"], member["last_name"]),
+                normalize_username(member["username"]),
+                member["user_id"],
+                "",
+                "",
+                "",
+                "",
+                "",
+            ]
+        )
+
+    run_date = (target_date - timedelta(days=1)).isoformat()
+    run = db_obj.get_run(run_date)
+    kind = _row_get(run, "kind")
+    poll_id = _row_get(run, "poll_id")
+    if run is None or kind == "skipped" or not poll_id:
+        rows.append(
+            [
+                report_date,
+                "Опрос",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "опрос на эту дату не найден",
+                "",
+                "",
+            ]
+        )
+    else:
+        options = _poll_options_for_run(db_obj, run)
+        vote_rows = db_obj.get_poll_votes_with_members(poll_id)
+        voted_ids = {int(row["user_id"]) for row in vote_rows}
+        for row in vote_rows:
+            uid = int(row["user_id"])
+            member_exists = row["member_user_id"] is not None
+            if member_exists and not row["member_active"]:
+                continue
+            member_username = row["username"]
+            vote_username = row["vote_username"]
+            if db_obj.is_excluded(uid, member_username):
+                continue
+            if (
+                vote_username
+                and normalize_username(vote_username) != normalize_username(member_username)
+                and db_obj.is_excluded(uid, vote_username)
+            ):
+                continue
+            first_name = (row["first_name"] if member_exists else None) or row["vote_first_name"]
+            last_name = row["last_name"] if member_exists else None
+            username = member_username or vote_username
+            _, option_label = _vote_option_label(row["option_ids"], options)
+            rows.append(
+                [
+                    report_date,
+                    "Опрос",
+                    _plain_member_name(first_name, last_name),
+                    normalize_username(username),
+                    uid,
+                    "",
+                    "",
+                    option_label,
+                    format_timestamp(row["voted_at"]),
+                    "",
+                ]
+            )
+        for member in _non_voter_members(db_obj, voted_ids):
+            rows.append(
+                [
+                    report_date,
+                    "Не проголосовали",
+                    _plain_member_name(member["first_name"], member["last_name"]),
+                    normalize_username(member["username"]),
+                    member["user_id"],
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                ]
+            )
+
+    return _make_csv_bytes(header, rows)
 
 
 def format_history_text(rows: Iterable[Any], max_chars: int = 3900) -> str:
@@ -3130,6 +3769,7 @@ bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher(storage=MemoryStorage())
 scheduler: Optional[AsyncIOScheduler] = None
 _expiry_lock = asyncio.Lock()
+_auto_report_lock = asyncio.Lock()
 _purge_confirmations: dict[str, dict] = {}
 
 
@@ -3388,6 +4028,108 @@ def reschedule_reminder_job():
         scheduled_reminder,
         CronTrigger(hour=hour, minute=minute, timezone=TIMEZONE),
         id="daily_reminder",
+        replace_existing=True,
+        coalesce=True,
+        max_instances=1,
+        misfire_grace_time=3600,
+    )
+
+
+async def scheduled_report(reason: str = "scheduled") -> bool:
+    """Публикует ежедневный автоотчёт на завтра в отчётную группу.
+
+    Отчёт строится тем же построителем, что и /schedule_report завтра:
+    графики и блок «Без графика» на завтра, плюс результаты сегодняшнего
+    опроса, если он уже опубликован. Повторно за один календарный день
+    (МСК) автоотчёт не отправляется.
+    """
+    if _auto_report_lock.locked():
+        log.info("Auto report skipped (%s): already running", reason)
+        return False
+    async with _auto_report_lock:
+        try:
+            if not db.report_enabled():
+                log.info("Auto report skipped (%s): disabled", reason)
+                return False
+            date_key = today_key()
+            if db.get_setting("last_auto_report_date") == date_key:
+                log.info("Auto report skipped (%s): already sent for %s", reason, date_key)
+                return False
+            target_date = today_msk() + timedelta(days=1)
+            chunks = build_schedule_report(db, target_date)
+            # Если отправка оборвалась на середине (например, Telegram вернул
+            # временную ошибку), при повторе досылаем только оставшиеся части,
+            # чтобы не задублировать уже опубликованные сообщения.
+            start_index = 0
+            if db.get_setting("auto_report_progress_date") == date_key:
+                try:
+                    start_index = int(db.get_setting("auto_report_progress_chunks") or "0")
+                except (TypeError, ValueError):
+                    start_index = 0
+                start_index = max(0, min(start_index, len(chunks)))
+            for index in range(start_index, len(chunks)):
+                await bot.send_message(
+                    REPORT_CHAT_ID,
+                    chunks[index],
+                    disable_web_page_preview=True,
+                )
+                db.set_setting("auto_report_progress_date", date_key)
+                db.set_setting("auto_report_progress_chunks", str(index + 1))
+            if start_index:
+                log.info(
+                    "Auto report resumed: date=%s from_chunk=%d/%d (%s)",
+                    target_date.isoformat(),
+                    start_index + 1,
+                    len(chunks),
+                    reason,
+                )
+            db.set_setting("last_auto_report_date", date_key)
+            db.set_setting("auto_report_progress_date", "")
+            db.set_setting("auto_report_progress_chunks", "0")
+            log.info(
+                "Auto report sent: date=%s chunks=%d (%s)",
+                target_date.isoformat(),
+                len(chunks),
+                reason,
+            )
+            return True
+        except TelegramForbiddenError as exc:
+            log.warning(
+                "Автоотчёт не отправлен в REPORT_CHAT_ID=%s: нет доступа (%s)",
+                REPORT_CHAT_ID,
+                redact_token(exc),
+            )
+        except TelegramBadRequest as exc:
+            log.warning(
+                "Автоотчёт не отправлен в REPORT_CHAT_ID=%s: %s",
+                REPORT_CHAT_ID,
+                redact_token(exc),
+            )
+        except TelegramAPIError as exc:
+            log.warning(
+                "Временная ошибка Telegram при отправке автоотчёта в REPORT_CHAT_ID=%s: %s",
+                REPORT_CHAT_ID,
+                redact_token(exc),
+            )
+        except sqlite3.Error:
+            log.exception("Ошибка БД при формировании автоотчёта")
+        except Exception:
+            log.exception("Не удалось отправить автоотчёт")
+        return False
+
+
+def reschedule_report_job():
+    if scheduler is None:
+        return
+    try:
+        hour, minute = db.get_report_time()
+    except sqlite3.Error:
+        log.exception("Не удалось перепланировать автоотчёт: ошибка чтения времени из БД")
+        return
+    scheduler.add_job(
+        scheduled_report,
+        CronTrigger(hour=hour, minute=minute, timezone=TIMEZONE),
+        id="daily_report",
         replace_existing=True,
         coalesce=True,
         max_instances=1,
@@ -4644,6 +5386,8 @@ async def cmd_status(message: Message):
         today_status = "уже обработан" if run else f"ожидает публикации в {POLL_HOUR:02d}:{POLL_MINUTE:02d} МСК"
         hour, minute = db.get_reminder_time()
         reminder_state = "включены" if db.reminder_enabled() else "выключены"
+        report_hour, report_minute = db.get_report_time()
+        report_state = "включён" if db.report_enabled() else "выключен"
         active_count = len(db.list_members())
         excluded_count = len(db.list_excluded())
     except sqlite3.Error:
@@ -4657,6 +5401,7 @@ async def cmd_status(message: Message):
         f"Активных участников: {active_count}\n"
         f"Исключений: {excluded_count}\n"
         f"Напоминания: {reminder_state}, время {hour:02d}:{minute:02d} МСК\n"
+        f"Автоотчёт на завтра: {report_state}, время {report_hour:02d}:{report_minute:02d} МСК\n"
         "Проверка сроков графиков: ежедневно в 00:00 МСК + при запуске\n"
         f"Автобэкапы базы: ежедневно в {BACKUP_HOUR:02d}:{BACKUP_MINUTE:02d} МСК, "
         f"хранятся последние {BACKUP_KEEP} копий\n"
@@ -4714,8 +5459,8 @@ async def cmd_delete_user(message: Message, command: CommandObject):
             html.escape(error)
             + "\n\nИспользование: /delete_user @username или ID (можно ответом на сообщение).\n"
             "Команда навсегда удаляет все данные о человеке: запись участника, исключения, "
-            "графики, историю графиков, уведомления о сроках, голоса в опросах и журнал действий. "
-            "Восстановить их будет нельзя."
+            "графики, историю графиков, уведомления о сроках и напоминания, голоса в опросах "
+            "и журнал действий. Восстановить их будет нельзя."
         )
         return
     try:
@@ -4755,6 +5500,7 @@ async def cmd_delete_user(message: Message, command: CommandObject):
         ("schedules", "Графики"),
         ("schedule_history", "История графиков"),
         ("schedule_expiry_state", "Уведомления о сроках"),
+        ("schedule_reminders", "Напоминания о графике"),
         ("poll_votes", "Голоса в опросах"),
         ("action_history", "Журнал действий"),
     ]
@@ -4978,6 +5724,7 @@ async def cb_cleanup_purge_confirm(callback: CallbackQuery):
                 ("schedules", "Графики"),
                 ("schedule_history", "История графиков"),
                 ("schedule_expiry_state", "Уведомления о сроках"),
+                ("schedule_reminders", "Напоминания о графике"),
                 ("poll_votes", "Голоса в опросах"),
                 ("action_history", "Журнал действий"),
             ]
@@ -5212,6 +5959,136 @@ async def cmd_reminder_time(message: Message, command: CommandObject):
 # Команды отчётов и истории (только администраторы основной/отчётной группы)
 # ---------------------------------------------------------------------------
 
+def _report_logic_text() -> str:
+    return (
+        "Логика автоотчёта: каждый день в заданное время бот публикует в отчётную группу "
+        "отчёт на завтра — то же самое, что /schedule_report завтра: графики на завтра, "
+        "блок «Без графика» на завтра и результаты сегодняшнего опроса, если он уже "
+        "опубликован (включая список не проголосовавших). Если сегодня автоотчёт уже "
+        "отправлялся, повторно он не уйдёт."
+    )
+
+
+@dp.message(Command("report_on"))
+async def cmd_report_on(message: Message):
+    if not await admin_only(message):
+        return
+    try:
+        db.set_setting("report_enabled", "1")
+        hour, minute = db.get_report_time()
+    except sqlite3.Error:
+        log.exception("Ошибка БД в /report_on")
+        await message.answer(
+            "Не удалось включить автоотчёт из-за ошибки базы данных. Попробуй ещё раз чуть позже."
+        )
+        return
+    reschedule_report_job()
+    await message.answer(
+        "Автоотчёт включён.\n"
+        f"Время: <b>{hour:02d}:{minute:02d} МСК</b>\n"
+        f"Куда: отчётная группа <code>{REPORT_CHAT_ID}</code>\n\n"
+        + _report_logic_text()
+    )
+    try:
+        await startup_report_if_needed()
+    except Exception:
+        log.exception("Ошибка отправки автоотчёта после /report_on")
+
+
+@dp.message(Command("report_off"))
+async def cmd_report_off(message: Message):
+    if not await admin_only(message):
+        return
+    try:
+        db.set_setting("report_enabled", "0")
+    except sqlite3.Error:
+        log.exception("Ошибка БД в /report_off")
+        await message.answer(
+            "Не удалось выключить автоотчёт из-за ошибки базы данных. Попробуй ещё раз чуть позже."
+        )
+        return
+    await message.answer(
+        "Автоотчёт выключен. Ручной /schedule_report продолжает работать."
+    )
+
+
+@dp.message(Command("report_time"))
+async def cmd_report_time(message: Message, command: CommandObject):
+    if not await admin_only(message):
+        return
+    parsed = parse_hhmm(command.args or "")
+    if not parsed:
+        try:
+            hour, minute = db.get_report_time()
+        except sqlite3.Error:
+            hour, minute = REPORT_HOUR_DEFAULT, REPORT_MINUTE_DEFAULT
+        await message.answer(
+            "Использование: /report_time HH:MM\n"
+            f"Например: /report_time 16:30\nСейчас: {hour:02d}:{minute:02d} МСК"
+        )
+        return
+    hour, minute = parsed
+    try:
+        db.set_setting("report_time", f"{hour:02d}:{minute:02d}")
+    except sqlite3.Error:
+        log.exception("Ошибка БД в /report_time")
+        await message.answer(
+            "Не удалось изменить время автоотчёта из-за ошибки базы данных. "
+            "Попробуй ещё раз чуть позже."
+        )
+        return
+    reschedule_report_job()
+    await message.answer(
+        f"Время автоотчёта изменено: <b>{hour:02d}:{minute:02d} МСК</b>.\n\n"
+        + _report_logic_text()
+    )
+    try:
+        await startup_report_if_needed()
+    except Exception:
+        log.exception("Ошибка отправки автоотчёта после /report_time")
+
+
+@dp.message(Command("report_status"))
+async def cmd_report_status(message: Message):
+    if not await admin_only(message):
+        return
+    try:
+        enabled = db.report_enabled()
+        hour, minute = db.get_report_time()
+        last_date = db.get_setting("last_auto_report_date")
+    except sqlite3.Error:
+        log.exception("Ошибка БД в /report_status")
+        await message.answer(
+            "Не удалось получить статус автоотчёта из-за ошибки базы данных. "
+            "Попробуй ещё раз чуть позже."
+        )
+        return
+    today = today_key()
+    if not enabled:
+        today_line = "сегодня автоотчёт не отправится (выключен)"
+    elif last_date == today:
+        today_line = "сегодня автоотчёт уже отправлен"
+    else:
+        now = now_msk()
+        scheduled = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if now >= scheduled:
+            today_line = (
+                "сегодня ещё не отправлен — отправится при включении/изменении "
+                "времени или перезапуске"
+            )
+        else:
+            today_line = f"сегодня ожидается в {hour:02d}:{minute:02d} МСК"
+    await message.answer(
+        "<b>Автоотчёт по расписанию</b>\n"
+        f"Статус: <b>{'включён' if enabled else 'выключен'}</b>\n"
+        f"Время: <b>{hour:02d}:{minute:02d} МСК</b>\n"
+        "Цель отчёта: <b>завтра</b>\n"
+        f"Отчётная группа: <code>{REPORT_CHAT_ID}</code>\n"
+        f"Сегодня: {today_line}\n\n"
+        + _report_logic_text()
+    )
+
+
 @dp.message(Command("schedule_report"))
 async def cmd_schedule_report(message: Message, command: CommandObject):
     if not await admin_only(message):
@@ -5276,6 +6153,216 @@ async def cmd_schedule_report(message: Message, command: CommandObject):
         await message.answer(
             f"Отчёт по графикам и опросу на {format_date_ru(target_date)} отправлен в отчётную группу."
         )
+
+
+@dp.message(Command("schedule_remind"))
+async def cmd_schedule_remind(message: Message, command: CommandObject):
+    if not await admin_only(message):
+        return
+    target_date, error = parse_remind_date(command.args or "")
+    if error or target_date is None:
+        await message.answer(html.escape(error or "Не удалось понять дату."))
+        return
+    try:
+        members = _no_schedule_members(db, target_date)
+    except sqlite3.Error:
+        log.exception("Ошибка БД при поиске участников без графика на %s", target_date.isoformat())
+        await message.answer(
+            "Не удалось получить список участников без графика из-за ошибки базы данных. "
+            "Попробуй ещё раз чуть позже."
+        )
+        return
+    if not members:
+        await message.answer(
+            f"У всех активных участников уже есть график на {format_date_ru(target_date)} — "
+            "напоминать некому."
+        )
+        return
+
+    reminder_text = (
+        f"Привет! У тебя пока нет графика на {format_date_ru(target_date)}.\n\n"
+        "Пожалуйста, открой этот чат со мной, нажми /start и отправь график. "
+        "Например:\n"
+        f"{format_date_ru(target_date)} до 22:00\n"
+        "Причина: ...\n\n"
+        "Если причина не указана — ничего страшного, просто напиши время."
+    )
+    sent = blocked = failed = already = 0
+    target_key = target_date.isoformat()
+    for member in members:
+        uid = member["user_id"]
+        if uid is None:
+            continue
+        try:
+            claimed = db.claim_schedule_reminder(uid, target_key)
+        except sqlite3.Error:
+            log.exception("Ошибка БД при фиксации напоминания о графике user_id=%s", uid)
+            failed += 1
+            continue
+        if not claimed:
+            already += 1
+            continue
+        try:
+            await bot.send_message(uid, reminder_text, reply_markup=menu_keyboard())
+        except TelegramForbiddenError as exc:
+            log.warning(
+                "Напоминание о графике не доставлено user_id=%s: %s",
+                uid,
+                redact_token(exc),
+            )
+            try:
+                db.finish_schedule_reminder(uid, target_key, "blocked")
+            except sqlite3.Error:
+                log.exception("Не удалось сохранить статус напоминания user_id=%s", uid)
+            blocked += 1
+        except TelegramBadRequest as exc:
+            log.warning(
+                "Напоминание о графике не доставлено user_id=%s: %s",
+                uid,
+                redact_token(exc),
+            )
+            try:
+                db.finish_schedule_reminder(uid, target_key, "blocked")
+            except sqlite3.Error:
+                log.exception("Не удалось сохранить статус напоминания user_id=%s", uid)
+            blocked += 1
+        except Exception as exc:
+            log.warning(
+                "Временная ошибка отправки напоминания о графике user_id=%s: %s",
+                uid,
+                redact_token(exc),
+            )
+            try:
+                db.release_schedule_reminder(uid, target_key)
+            except sqlite3.Error:
+                log.exception("Не удалось снять блокировку напоминания user_id=%s", uid)
+            failed += 1
+        else:
+            try:
+                db.finish_schedule_reminder(uid, target_key, "sent")
+            except sqlite3.Error:
+                log.exception("Не удалось сохранить статус напоминания user_id=%s", uid)
+            sent += 1
+    log.info(
+        "Schedule reminders for %s: total=%d sent=%d already=%d blocked=%d failed=%d",
+        target_date.isoformat(),
+        len(members),
+        sent,
+        already,
+        blocked,
+        failed,
+    )
+    lines = [
+        f"<b>Напоминания о графике на {format_date_ru(target_date)}</b>",
+        f"Без графика: <b>{len(members)}</b>",
+        f"Отправлено в ЛС: <b>{sent}</b>",
+        f"Не доставлено (заблокировали бота / нет диалога): <b>{blocked}</b>",
+    ]
+    if already:
+        lines.append(
+            f"Повторно не отправляли (уже была попытка в этот день): <b>{already}</b>"
+        )
+    if failed:
+        lines.append(f"Ошибок отправки: <b>{failed}</b> (можно повторить позже)")
+    if blocked:
+        lines.append(
+            "У недоступных участников бот не может открыть диалог первым — "
+            "им нужно самим нажать /start в ЛС с ботом."
+        )
+    await message.answer("\n".join(lines))
+
+
+@dp.message(Command("stats"))
+async def cmd_stats(message: Message, command: CommandObject):
+    if not await admin_only(message):
+        return
+    limit, error = parse_stats_limit(command.args or "")
+    if error:
+        await message.answer(html.escape(error))
+        return
+    try:
+        messages = build_statistics_text(db, limit)
+    except sqlite3.Error:
+        log.exception("Ошибка БД в /stats")
+        await message.answer(
+            "Не удалось собрать статистику из-за ошибки базы данных. Попробуй ещё раз чуть позже."
+        )
+        return
+    for text in messages:
+        await message.answer(text, disable_web_page_preview=True)
+
+
+EXPORT_USAGE = (
+    "Использование:\n"
+    "/export votes — CSV со всеми голосами и пропусками\n"
+    "/export report — CSV отчёта на сегодня\n"
+    "/export report завтра — CSV отчёта на завтра\n"
+    "/export report 28.12.2026 — CSV отчёта на дату"
+)
+
+
+@dp.message(Command("export"))
+async def cmd_export(message: Message, command: CommandObject):
+    if not await admin_only(message):
+        return
+    parts = (command.args or "").strip().split()
+    if not parts:
+        await message.answer(html.escape(EXPORT_USAGE))
+        return
+    kind = parts[0].lower()
+    if kind in ("votes", "голоса"):
+        if len(parts) != 1:
+            await message.answer(html.escape(EXPORT_USAGE))
+            return
+        try:
+            data = build_votes_csv(db)
+            poll_count = len(db.list_poll_runs())
+        except sqlite3.Error:
+            log.exception("Ошибка БД при экспорте голосов")
+            await message.answer(
+                "Не удалось подготовить CSV из-за ошибки базы данных. Попробуй ещё раз чуть позже."
+            )
+            return
+        filename = f"imperium_votes_{now_msk().strftime('%Y%m%d-%H%M%S')}.csv"
+        caption = (
+            "📄 <b>CSV: голоса и пропуски</b>\n"
+            f"Опросов: <b>{poll_count}</b>. В таблице отмечены активность и исключения участников."
+        )
+    elif kind in ("report", "отчёт", "отчет"):
+        target_date, error = parse_report_date(" ".join(parts[1:]))
+        if error or target_date is None:
+            await message.answer(html.escape(EXPORT_USAGE))
+            return
+        try:
+            data = build_report_csv(db, target_date)
+        except sqlite3.Error:
+            log.exception("Ошибка БД при экспорте отчёта на %s", target_date.isoformat())
+            await message.answer(
+                "Не удалось подготовить CSV из-за ошибки базы данных. Попробуй ещё раз чуть позже."
+            )
+            return
+        filename = f"imperium_report_{target_date.isoformat()}.csv"
+        caption = f"📄 <b>CSV отчёта на {format_date_ru(target_date)}</b>"
+    else:
+        await message.answer(html.escape(EXPORT_USAGE))
+        return
+
+    try:
+        document = BufferedInputFile(data, filename=filename)
+        await bot.send_document(message.chat.id, document, caption=caption)
+    except TelegramAPIError as exc:
+        log.warning("Не удалось отправить CSV-файл: %s", redact_token(exc))
+        await message.answer(
+            "Не удалось отправить CSV-файл в Telegram. Попробуй ещё раз чуть позже."
+        )
+        return
+    log.info(
+        "CSV export sent: kind=%s filename=%s bytes=%d by=%s",
+        kind,
+        filename,
+        len(data),
+        message.from_user.id if message.from_user else None,
+    )
 
 
 @dp.message(Command("history"))
@@ -5515,6 +6602,27 @@ async def scheduled_expiry_check():
     await notify_expired_schedules(reason="scheduled")
 
 
+async def startup_report_if_needed() -> bool:
+    """Догоняет автоотчёт (на завтра), если включён, время прошло и сегодня не отправляли."""
+    try:
+        if not db.report_enabled():
+            return False
+        hour, minute = db.get_report_time()
+        now = now_msk()
+        scheduled = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if now < scheduled:
+            return False
+        if db.get_setting("last_auto_report_date") == today_key():
+            return False
+        return await scheduled_report(reason="startup")
+    except sqlite3.Error:
+        log.exception("Ошибка БД при стартовой проверке автоотчёта")
+        return False
+    except Exception:
+        log.exception("Ошибка стартовой проверки автоотчёта")
+        return False
+
+
 async def scheduled_backup():
     try:
         info = create_db_backup(db, reason="auto")
@@ -5579,6 +6687,16 @@ def add_scheduler_jobs(sched: AsyncIOScheduler):
         max_instances=1,
         misfire_grace_time=3600,
     )
+    report_hour, report_minute = db.get_report_time()
+    sched.add_job(
+        scheduled_report,
+        CronTrigger(hour=report_hour, minute=report_minute, timezone=TIMEZONE),
+        id="daily_report",
+        replace_existing=True,
+        coalesce=True,
+        max_instances=1,
+        misfire_grace_time=3600,
+    )
     sched.add_job(
         scheduled_backup,
         CronTrigger(hour=BACKUP_HOUR, minute=BACKUP_MINUTE, timezone=TIMEZONE),
@@ -5597,6 +6715,13 @@ async def main():
         BotCommand(command="help", description="Справка по командам"),
         BotCommand(command="cancel", description="Отменить действие в личном кабинете"),
         BotCommand(command="schedule_report", description="Отчёт по графикам и опросу в отчётную группу"),
+        BotCommand(command="schedule_remind", description="Напомнить в ЛС тем, у кого нет графика"),
+        BotCommand(command="report_on", description="Включить ежедневный автоотчёт на завтра"),
+        BotCommand(command="report_off", description="Выключить ежедневный автоотчёт"),
+        BotCommand(command="report_time", description="Время автоотчёта на завтра (HH:MM)"),
+        BotCommand(command="report_status", description="Статус автоотчёта"),
+        BotCommand(command="stats", description="Статистика голосов, пропусков и активности"),
+        BotCommand(command="export", description="CSV-выгрузка голосов или отчёта"),
         BotCommand(command="history", description="Журнал действий (для администраторов)"),
         BotCommand(command="now", description="Опубликовать опрос сейчас"),
         BotCommand(command="skip", description="Пропустить сегодняшний опрос"),
@@ -5649,6 +6774,13 @@ async def main():
         minute,
     )
     log.info("Schedule expiry job: daily at 00:00:05 Europe/Moscow + startup catch-up")
+    report_hour, report_minute = db.get_report_time()
+    log.info(
+        "Auto report: enabled=%s, time=%02d:%02d Europe/Moscow",
+        db.report_enabled(),
+        report_hour,
+        report_minute,
+    )
     log.info(
         "DB backup job: daily at %02d:%02d Europe/Moscow, keep=%d",
         BACKUP_HOUR,
@@ -5660,6 +6792,10 @@ async def main():
             await startup_backup_if_needed()
         except Exception:
             log.exception("Ошибка стартовой проверки резервных копий")
+        try:
+            await startup_report_if_needed()
+        except Exception:
+            log.exception("Ошибка стартовой проверки автоотчёта")
         try:
             await send_reminder_for_today(reason="startup")
         except Exception:

@@ -246,12 +246,18 @@ def test_build_schedule_report_rule_filter_sort_and_format(use_db):
     text = chunks[0]
     assert "График участников" in text and "27.12.2026" in text
     assert "МСК" in text
-    # Только активные, неисключённые, с графиком на дату.
-    assert "Вор" not in text and "Ушедший" not in text and "Безграфиковый" not in text and "Другой" not in text
+    # В блоке участников только активные, неисключённые, с графиком на дату.
+    participants_part = text.split("Без графика", 1)[0]
+    no_schedule_part = text.split("Без графика", 1)[1].split("Опрос на", 1)[0]
+    assert "Вор" not in text and "Ушедший" not in text
+    assert "Безграфиковый" not in participants_part and "Другой" not in participants_part
+    # Активные участники без графика на дату — в отдельном блоке.
+    assert "Безграфиковый (@noschedule)" in no_schedule_part
+    assert "Другой (@otherday)" in no_schedule_part
     # Сортировка: 21:00 Борис, затем 23:00 Анна (1101), затем 23:00 Анна (1106).
-    pos_boris = text.index("Борис")
-    pos_anna1 = text.index("работа")
-    pos_anna2 = text.index("учёба")
+    pos_boris = participants_part.index("Борис")
+    pos_anna1 = participants_part.index("работа")
+    pos_anna2 = participants_part.index("учёба")
     assert pos_boris < pos_anna1 < pos_anna2
     # Discord-ник отображается.
     assert "Discord: Boris#777" in text
@@ -346,7 +352,7 @@ def test_build_schedule_report_includes_poll_results_and_filters(use_db):
     assert "Борис (@boris)" in poll_part
     assert "Безграфиковый (@noschedule)" in poll_part
     assert "Голосующий &lt;b&gt; (@voter2)" in poll_part
-    assert text.index("Буду ровно в 19:00") < text.index("Безграфиковый") < text.index("Не смогу быть")
+    assert poll_part.index("Буду ровно в 19:00") < poll_part.index("Безграфиковый") < poll_part.index("Не смогу быть")
     # Отдельный блок: активные неисключённые участники, которые не голосовали.
     assert "Не проголосовали</b> — 3:" in text
     non_voters_part = text.split("Не проголосовали</b>", 1)[1]

@@ -419,7 +419,13 @@ def test_add_scheduler_jobs_ids_replace_existing_and_timezone(use_db, monkeypatc
     sched = FakeScheduler()
     main.add_scheduler_jobs(sched)
     main.add_scheduler_jobs(sched)  # повторный вызов не создаёт дублей
-    assert set(sched.jobs) == {"daily_poll", "daily_reminder", "schedule_expiry", "daily_backup"}
+    assert set(sched.jobs) == {
+        "daily_poll",
+        "daily_reminder",
+        "schedule_expiry",
+        "daily_report",
+        "daily_backup",
+    }
     for job_id, job in sched.jobs.items():
         assert job["replace_existing"] is True
         assert job["max_instances"] == 1
@@ -428,10 +434,12 @@ def test_add_scheduler_jobs_ids_replace_existing_and_timezone(use_db, monkeypatc
     assert str(sched.jobs["daily_poll"]["trigger"]) == "cron[hour='17', minute='0']"
     assert str(sched.jobs["daily_reminder"]["trigger"]) == "cron[hour='17', minute='25']"
     assert str(sched.jobs["schedule_expiry"]["trigger"]) == "cron[hour='0', minute='0', second='5']"
+    assert str(sched.jobs["daily_report"]["trigger"]) == "cron[hour='16', minute='30']"
     assert str(sched.jobs["daily_backup"]["trigger"]) == "cron[hour='4', minute='0']"
     assert sched.jobs["daily_poll"]["func"] is main.scheduled_poll
     assert sched.jobs["daily_reminder"]["func"] is main.scheduled_reminder
     assert sched.jobs["schedule_expiry"]["func"] is main.scheduled_expiry_check
+    assert sched.jobs["daily_report"]["func"] is main.scheduled_report
     assert sched.jobs["daily_backup"]["func"] is main.scheduled_backup
 
     # Изменённое время напоминания попадает в задание.
@@ -439,7 +447,11 @@ def test_add_scheduler_jobs_ids_replace_existing_and_timezone(use_db, monkeypatc
     monkeypatch.setattr(main, "scheduler", sched)
     main.reschedule_reminder_job()
     assert str(sched.jobs["daily_reminder"]["trigger"]) == "cron[hour='9', minute='45']"
-    assert len(sched.jobs) == 4
+    # Изменённое время автоотчёта тоже перепланирует задание.
+    use_db.set_setting("report_time", "15:10")
+    main.reschedule_report_job()
+    assert str(sched.jobs["daily_report"]["trigger"]) == "cron[hour='15', minute='10']"
+    assert len(sched.jobs) == 5
 
 
 async def test_startup_and_scheduled_backup_create_and_skip_recent(use_db, monkeypatch):
