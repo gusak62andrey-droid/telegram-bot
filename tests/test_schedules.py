@@ -255,10 +255,18 @@ def test_build_schedule_report_rule_filter_sort_and_format(use_db):
     assert pos_boris < pos_anna1 < pos_anna2
     # Discord-ник отображается.
     assert "Discord: Boris#777" in text
+    # Имя показывается вместе с @username.
+    assert "Борис (@boris)" in text and "Анна (@anna2)" in text
+    # Без причины — пометка про полный график и пояснение в скобках.
+    assert (
+        "Борис (@boris) (Discord: Boris#777) — будет сидеть полный график до 21:00 "
+        "(т.к. не написал причину)"
+    ) in text
     # HTML экранирован, причина показана.
     assert "работа &lt;b&gt;" in text and "работа <b>" not in text
     assert "до 21:00" in text and "до 23:00" in text
-    assert "причина: работа &lt;b&gt;" in text
+    assert "Анна (@anna) — до 23:00 (причина: работа &lt;b&gt;)" in text
+    assert "Анна (@anna2) — до 23:00 (причина: учёба)" in text
     assert text.count("•") == 3
     assert len(text) < 4096
 
@@ -334,6 +342,15 @@ def test_build_schedule_report_includes_poll_results_and_filters(use_db):
     assert text.count("•") == 3
     # В блоке опроса участники сгруппированы по вариантам, внутри — по имени.
     assert text.index("Буду ровно в 19:00") < text.index("Безграфиковый") < text.index("Не смогу быть")
+    # Отдельный блок: активные неисключённые участники, которые не голосовали.
+    assert "Не проголосовали</b> — 3:" in text
+    non_voters_part = text.split("Не проголосовали</b>", 1)[1]
+    assert "Анна (@anna)" in non_voters_part
+    assert "Анна (@anna2)" in non_voters_part
+    assert "Другой (@otherday)" in non_voters_part
+    assert "Вор" not in non_voters_part and "Ушедший" not in non_voters_part
+    assert "Борис" not in non_voters_part and "Безграфиковый" not in non_voters_part
+    assert "Голосующий" not in non_voters_part
 
 
 def test_build_schedule_report_poll_fallback_empty_skipped_and_no_poll(use_db):
@@ -349,10 +366,11 @@ def test_build_schedule_report_poll_fallback_empty_skipped_and_no_poll(use_db):
     text2 = "\n".join(main.build_schedule_report(db, D(2026, 12, 27)))
     assert "проголосовали: 1:" in text2 and "Буду" in text2 and "Первый" in text2
 
-    # Опрос есть, но голосов нет.
+    # Опрос есть, но голосов нет: все активные участники с ID попадают в «Не проголосовали».
     db.record_run("2026-12-26", "manual", 701, "poll-empty", ["Буду"])
     text3 = "\n".join(main.build_schedule_report(db, D(2026, 12, 27)))
     assert "голосов пока нет" in text3
+    assert "Не проголосовали</b> — 1:" in text3 and "Первый (@v1)" in text3
 
     # Опрос пропущен — считаем, что опроса на дату нет.
     db.record_run("2026-12-26", "skipped", 0)
@@ -368,6 +386,7 @@ def test_build_schedule_report_poll_only_excluded_and_chunking(use_db):
     db.record_vote("poll-excluded", 1401, "excluded_voter", "Исключённый", [0])
     text = "\n".join(main.build_schedule_report(db, D(2026, 12, 27)))
     assert "проголосовали: 0 из 1" in text and "Исключённый" not in text
+    assert "Не проголосовали:</b> нет" in text
 
     # Много голосов в опросе: отчёт разбивается, все голоса и названия вариантов на месте.
     db.record_run("2026-12-26", "scheduled", 702, "poll-big", ["Буду", "Не буду"])
@@ -384,6 +403,38 @@ def test_build_schedule_report_poll_only_excluded_and_chunking(use_db):
     for i in (0, 149, 299):
         assert f"Голосующий{i:03d}" in joined
     assert "Опрос на 27.12.2026" in joined and "проголосовали: 300:" in joined
+
+
+def test_build_schedule_report_non_voters_usernames_and_all_voted(use_db):
+    db = use_db
+    now = msk(2026, 12, 26, 9, 0)
+    db.record_run("2026-12-26", "scheduled", 700, "poll-nv", ["Буду", "Не буду"])
+    db.register_telegram_user(2101, "voted_user", "Проголосовавший", None)
+    db.replace_schedule(2101, entries(((2026, 12, 27), "22:00", "работа")), now=now)
+    db.register_telegram_user(2102, "silent_user", "Молчун", None)
+    db.register_telegram_user(2103, None, "Без ника", None)
+    db.register_telegram_user(2104, "banned_user", "Исключённый", None)
+    db.exclude_target(user_id=2104, username="banned_user")
+    db.register_telegram_user(2105, "gone_user", "Ушедший", None)
+    db.deactivate_member(2105, source="chat_member", action="member_leave")
+    db.record_vote("poll-nv", 2101, "voted_user", "Проголосовавший", [0])
+
+    text = "\n".join(main.build_schedule_report(db, D(2026, 12, 27)))
+    assert "Не проголосовали</b> — 2:" in text
+    part = text.split("Не проголосовали</b>", 1)[1]
+    assert "Молчун (@silent_user)" in part
+    assert "Без ника" in part
+    assert "Исключённый" not in part and "Ушедший" not in part
+    assert "Проголосовавший" not in part
+    # Тот, кто голосовал, не упоминается как не проголосовавший.
+    assert text.index("Не проголосовали</b>") > text.index("Проголосовавший")
+
+    # Как только проголосовали все активные — блок сообщает, что не проголосовавших нет.
+    db.record_vote("poll-nv", 2102, "silent_user", "Молчун", [1])
+    db.record_vote("poll-nv", 2103, None, "Без ника", [1])
+    text2 = "\n".join(main.build_schedule_report(db, D(2026, 12, 27)))
+    assert "Не проголосовали:</b> нет" in text2
+    assert "Молчун (@silent_user)" not in text2
 
 
 # ---------------------------------------------------------------------------

@@ -71,6 +71,9 @@ async def test_start_help_private_and_groups(use_db, fsm):
     await main.cmd_start_help(group_msg, fsm(user.id))
     assert "/schedule_report" in group_msg.last_text and "/history" in group_msg.last_text
     assert "/now" in group_msg.last_text and "/exclude" in group_msg.last_text
+    assert "Для всех участников" in group_msg.last_text
+    assert "Для администраторов" in group_msg.last_text
+    assert "/start" in group_msg.last_text
 
     report_msg = FakeMessage(text="/help", user=user, chat=FakeChat(REPORT_CHAT_ID, ChatType.SUPERGROUP))
     await main.cmd_start_help(report_msg, fsm(user.id))
@@ -110,6 +113,9 @@ async def test_help_button_shows_instruction(use_db, fsm):
     assert "Инструкция по отправке графика" in text
     assert "Всё верно" in text and "Продлить график" in text
     assert "Europe/Moscow" in text
+    assert "1. Напиши, до какого времени ты доступен" in text
+    assert "Причина» необязательна" in text
+    assert "т.к. не написал причину" in text
     assert "Отправить график" in buttons(cb.last_edit["reply_markup"])
 
 
