@@ -74,6 +74,13 @@ POLL_MINUTE = int(os.getenv("POLL_MINUTE", "0"))
 REMINDER_HOUR_DEFAULT = int(os.getenv("REMINDER_HOUR", "17"))
 REMINDER_MINUTE_DEFAULT = int(os.getenv("REMINDER_MINUTE", "25"))
 MENTION_CHUNK_LIMIT = 3500
+BACKUP_HOUR = 4
+BACKUP_MINUTE = 0
+try:
+    BACKUP_KEEP = max(1, int(os.getenv("BACKUP_KEEP", "14") or "14"))
+except ValueError:
+    BACKUP_KEEP = 14
+PURGE_CONFIRM_TTL_SECONDS = 15 * 60
 
 SCHEMA_VERSION = 1
 MAX_DURATION_DAYS = 365
@@ -265,7 +272,11 @@ GROUP_HELP_TEXT = (
     "/include @username или ID — вернуть в учёт\n"
     "/forget @username или ID — убрать из упоминаний; вернётся, если снова напишет в группу или проголосует\n"
     "/cleanup — проверить участников, отметить вышедших неактивными и убрать устаревшие записи\n"
+    "/cleanup purge — показать неактивных и удалить их данные после подтверждения (навсегда)\n"
     "/delete_user @username или ID — навсегда удалить все данные о человеке (можно ответом на сообщение)\n\n"
+    "<b>Резервные копии</b>\n"
+    "/backup — создать копию базы данных прямо сейчас\n"
+    f"Автобэкап — каждый день в {BACKUP_HOUR:02d}:{BACKUP_MINUTE:02d} МСК, хранятся последние {BACKUP_KEEP} копий\n\n"
     "<b>Напоминания</b>\n"
     "/reminder_on — включить\n"
     "/reminder_off — выключить\n"
@@ -1342,6 +1353,12 @@ class Database:
             "SELECT * FROM members WHERE active=1 ORDER BY COALESCE(username, first_name)"
         ).fetchall()
 
+    def list_inactive_members(self):
+        return self.conn.execute(
+            "SELECT * FROM members WHERE active=0 ORDER BY "
+            "COALESCE(NULLIF(TRIM(first_name), ''), NULLIF(TRIM(last_name), ''), username, ''), id"
+        ).fetchall()
+
     def count_active_members(self) -> int:
         return int(self.conn.execute("SELECT COUNT(*) FROM members WHERE active=1").fetchone()[0])
 
@@ -1812,6 +1829,58 @@ class Database:
 
         found = any(count > 0 for count in deleted.values())
         return {"found": found, "deleted": deleted, "display": display}
+
+    def purge_inactive_members(
+        self,
+        only_keys: Optional[Iterable[tuple[Optional[int], Optional[str]]]] = None,
+    ) -> dict:
+        """Безвозвратно удаляет все данные неактивных участников (active=0).
+
+        Для каждого неактивного участника вызывается purge_user, поэтому
+        очищаются все таблицы, связанные с человеком. Активные участники
+        не затрагиваются. Если передан ``only_keys`` (набор пар
+        ``(user_id, username)``), удаляются только перечисленные неактивные
+        записи — это защищает подтверждение /cleanup purge от удаления
+        участников, которых не было в показанном списке.
+        """
+        allowed = None
+        if only_keys is not None:
+            allowed = {
+                (
+                    int(uid) if uid is not None else None,
+                    normalize_username(uname) if uname else None,
+                )
+                for uid, uname in only_keys
+            }
+        rows = self.list_inactive_members()
+        deleted_totals: dict[str, int] = {}
+        purged: list[dict] = []
+        for row in rows:
+            uid = row["user_id"]
+            uname = row["username"]
+            if uid is None and not uname:
+                continue
+            key = (
+                int(uid) if uid is not None else None,
+                normalize_username(uname) if uname else None,
+            )
+            if allowed is not None and key not in allowed:
+                continue
+            result = self.purge_user(uid, uname)
+            if not result.get("found"):
+                continue
+            for table, count in (result.get("deleted") or {}).items():
+                deleted_totals[table] = deleted_totals.get(table, 0) + int(count or 0)
+            purged.append(
+                {
+                    "user_id": uid,
+                    "username": uname,
+                    "first_name": row["first_name"],
+                    "last_name": row["last_name"],
+                    "deleted": result.get("deleted") or {},
+                }
+            )
+        return {"count": len(purged), "users": purged, "deleted": deleted_totals}
 
     # ----- опросы и напоминания (старая логика) ----------------------------
 
@@ -2325,6 +2394,126 @@ class Database:
             self.conn.close()
         except Exception:
             log.exception("Ошибка закрытия SQLite")
+
+
+# ---------------------------------------------------------------------------
+# Резервные копии базы данных
+# ---------------------------------------------------------------------------
+
+def resolve_backup_dir(db_path: Optional[str] = None) -> Optional[str]:
+    """Папка для резервных копий: BACKUP_DIR или <папка базы>/backups."""
+    raw = os.getenv("BACKUP_DIR", "").strip()
+    if raw:
+        return str(Path(raw).expanduser())
+    path = db_path if db_path is not None else DB_PATH
+    if not path or path == ":memory:":
+        return None
+    return str(Path(path).expanduser().resolve().parent / "backups")
+
+
+def format_bytes(size: int) -> str:
+    value = float(size)
+    for unit in ("Б", "КБ", "МБ", "ГБ"):
+        if value < 1024 or unit == "ГБ":
+            if unit == "Б":
+                return f"{int(value)} {unit}"
+            return f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{size} Б"
+
+
+def list_db_backups(db_obj: Optional[Database] = None) -> list[Path]:
+    db_obj = db_obj or db
+    backup_dir = resolve_backup_dir(db_obj.path)
+    if not backup_dir:
+        return []
+    folder = Path(backup_dir)
+    if not folder.exists():
+        return []
+    stem = Path(db_obj.path).stem
+    pattern = re.compile(
+        r"^" + re.escape(stem) + r"-\d{8}-\d{6}-[a-z0-9_-]+(?:-\d+)?\.sqlite3$"
+    )
+    files = [p for p in folder.iterdir() if p.is_file() and pattern.fullmatch(p.name)]
+    files.sort(key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
+    return files
+
+
+def create_db_backup(
+    db_obj: Optional[Database] = None,
+    reason: str = "manual",
+    *,
+    keep: Optional[int] = None,
+    now: Optional[datetime] = None,
+) -> dict:
+    """Создаёт согласованную резервную копию SQLite и удаляет старые копии."""
+    db_obj = db_obj or db
+    if getattr(db_obj, "_is_memory", False) or db_obj.path == ":memory:":
+        raise RuntimeError("База в памяти не поддерживает резервное копирование")
+    backup_dir = resolve_backup_dir(db_obj.path)
+    if not backup_dir:
+        raise RuntimeError("Не удалось определить папку для резервных копий")
+    folder = Path(backup_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = (now or now_msk()).strftime("%Y%m%d-%H%M%S")
+    safe_reason = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(reason or "manual")).strip("-").lower()
+    safe_reason = safe_reason or "manual"
+    stem = Path(db_obj.path).stem
+    filename = f"{stem}-{stamp}-{safe_reason}.sqlite3"
+    target = folder / filename
+    counter = 1
+    while target.exists():
+        counter += 1
+        target = folder / f"{stem}-{stamp}-{safe_reason}-{counter}.sqlite3"
+    temp = target.with_name(target.name + ".part")
+    if temp.exists():
+        temp.unlink()
+    try:
+        dest = sqlite3.connect(str(temp))
+        try:
+            db_obj.conn.backup(dest)
+        finally:
+            dest.close()
+        check = sqlite3.connect(str(temp))
+        try:
+            integrity = check.execute("PRAGMA integrity_check").fetchone()[0]
+        finally:
+            check.close()
+        if integrity != "ok":
+            raise sqlite3.DatabaseError(f"integrity_check: {integrity}")
+        os.replace(temp, target)
+    except Exception:
+        try:
+            if temp.exists():
+                temp.unlink()
+        except OSError:
+            pass
+        raise
+
+    keep_n = max(1, int(keep if keep is not None else BACKUP_KEEP))
+    removed = 0
+    backups = list_db_backups(db_obj)
+    for old in backups[keep_n:]:
+        try:
+            old.unlink()
+            removed += 1
+        except OSError:
+            log.warning("Не удалось удалить старую резервную копию: %s", old)
+    kept = len(list_db_backups(db_obj))
+    log.info(
+        "Резервная копия SQLite создана: %s (%d байт), удалено старых: %d",
+        target,
+        target.stat().st_size,
+        removed,
+    )
+    return {
+        "path": str(target),
+        "filename": target.name,
+        "dir": str(folder),
+        "size": target.stat().st_size,
+        "removed": removed,
+        "kept": kept,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -2895,6 +3084,7 @@ bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher(storage=MemoryStorage())
 scheduler: Optional[AsyncIOScheduler] = None
 _expiry_lock = asyncio.Lock()
+_purge_confirmations: dict[str, dict] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -4422,6 +4612,9 @@ async def cmd_status(message: Message):
         f"Исключений: {excluded_count}\n"
         f"Напоминания: {reminder_state}, время {hour:02d}:{minute:02d} МСК\n"
         "Проверка сроков графиков: ежедневно в 00:00 МСК + при запуске\n"
+        f"Автобэкапы базы: ежедневно в {BACKUP_HOUR:02d}:{BACKUP_MINUTE:02d} МСК, "
+        f"хранятся последние {BACKUP_KEEP} копий\n"
+        f"Папка бэкапов: <code>{html.escape(resolve_backup_dir(db.path) or 'недоступна')}</code>\n"
         f"Отчётная группа: <code>{REPORT_CHAT_ID}</code>"
     )
 
@@ -4531,9 +4724,264 @@ async def cmd_delete_user(message: Message, command: CommandObject):
     await message.answer("\n".join(lines))
 
 
-@dp.message(Command("cleanup"))
-async def cmd_cleanup(message: Message):
+@dp.message(Command("backup"))
+async def cmd_backup(message: Message):
     if not await admin_only(message):
+        return
+    try:
+        info = create_db_backup(db, reason="manual")
+    except Exception:
+        log.exception("Ошибка создания резервной копии по /backup")
+        await message.answer(
+            "Не удалось создать резервную копию базы. Проверь свободное место и попробуй ещё раз чуть позже."
+        )
+        return
+    lines = [
+        "<b>Резервная копия создана</b>",
+        f"Файл: <code>{html.escape(info['filename'])}</code>",
+        f"Размер: {format_bytes(info['size'])}",
+        f"Папка: <code>{html.escape(info['dir'])}</code>",
+        f"Копий в папке: {info['kept']} (хранятся последние {BACKUP_KEEP})",
+        f"Автобэкап: каждый день в {BACKUP_HOUR:02d}:{BACKUP_MINUTE:02d} МСК",
+    ]
+    if info.get("removed"):
+        lines.append(f"Удалено старых копий: {info['removed']}")
+    await message.answer("\n".join(lines))
+
+
+def _prune_purge_confirmations(now_ts: Optional[float] = None) -> None:
+    current = now_ts if now_ts is not None else now_msk().timestamp()
+    for token, pending in list(_purge_confirmations.items()):
+        created = float(pending.get("created", 0))
+        if current - created > PURGE_CONFIRM_TTL_SECONDS:
+            _purge_confirmations.pop(token, None)
+
+
+def _inactive_member_label(row: Any) -> str:
+    label = format_member_name(
+        row["first_name"],
+        row["last_name"],
+        row["username"],
+        row["user_id"],
+        with_username=True,
+    )
+    uid = row["user_id"]
+    if uid is not None and f"ID {uid}" not in label:
+        label = f"{label} — ID {uid}"
+    return label
+
+
+async def _start_cleanup_purge(message: Message) -> None:
+    try:
+        rows = db.list_inactive_members()
+    except sqlite3.Error:
+        log.exception("Cleanup purge: ошибка БД при чтении неактивных участников")
+        await message.answer(
+            "Не удалось прочитать список неактивных участников из-за ошибки базы данных. "
+            "Попробуй ещё раз чуть позже."
+        )
+        return
+    eligible = []
+    for row in rows:
+        uid = row["user_id"]
+        uname = normalize_username(row["username"]) if row["username"] else None
+        if uid is None and not uname:
+            continue
+        eligible.append((row, (uid, uname)))
+    skipped = len(rows) - len(eligible)
+    if not eligible:
+        text = "<b>Массовое удаление неактивных</b>\n\nНеактивных участников для удаления нет."
+        if skipped:
+            text += f"\nЗаписей без Telegram ID и username (удалить точечно нельзя): {skipped}."
+        await message.answer(text)
+        return
+
+    _prune_purge_confirmations()
+    token = uuid.uuid4().hex[:16]
+    _purge_confirmations[token] = {
+        "keys": [key for _, key in eligible],
+        "actor_id": message.from_user.id if message.from_user else None,
+        "chat_id": message.chat.id,
+        "created": now_msk().timestamp(),
+    }
+    header = (
+        "<b>Удалить неактивных участников безвозвратно?</b>\n\n"
+        f"Найдено неактивных участников: <b>{len(eligible)}</b>\n"
+        "Будут удалены их записи, графики, история графиков, уведомления о сроках, "
+        "голоса и журнал действий. Активные участники не затрагиваются. "
+        "После подтверждения восстановить данные будет нельзя.\n\n"
+    )
+    lines = [header]
+    shown = 0
+    used = len(header)
+    for row, _ in eligible:
+        line = f"• {html.escape(_inactive_member_label(row))}"
+        if used + len(line) + 1 > 3300:
+            break
+        lines.append(line)
+        used += len(line) + 1
+        shown += 1
+    if shown < len(eligible):
+        lines.append(f"… и ещё {len(eligible) - shown} — они тоже будут удалены.")
+    if skipped:
+        lines.append(f"Пропущено записей без Telegram ID и username: {skipped}.")
+    lines.append(f"\nПодтверди кнопкой ниже в течение {PURGE_CONFIRM_TTL_SECONDS // 60} минут.")
+    await message.answer(
+        "\n".join(lines),
+        reply_markup=make_keyboard(
+            [
+                [
+                    (
+                        f"Удалить навсегда ({len(eligible)})",
+                        f"cleanup:purge:confirm:{token}",
+                    ),
+                    ("Отмена", f"cleanup:purge:cancel:{token}"),
+                ]
+            ]
+        ),
+    )
+
+
+async def _callback_admin_ok(callback: CallbackQuery) -> bool:
+    message = callback.message
+    chat = getattr(message, "chat", None) if message is not None else None
+    chat_id = getattr(chat, "id", None)
+    if chat_id not in (CHAT_ID, REPORT_CHAT_ID):
+        await answer_callback(
+            callback,
+            "Эта команда работает только в основной или отчётной группе.",
+            show_alert=True,
+        )
+        return False
+    user = callback.from_user
+    if user is None or getattr(user, "is_bot", False):
+        return False
+    if not await is_chat_admin(user.id, chat_id):
+        await answer_callback(
+            callback,
+            "Эта команда доступна только администраторам этой группы.",
+            show_alert=True,
+        )
+        return False
+    return True
+
+
+@dp.callback_query(F.data.startswith("cleanup:purge:cancel:"))
+async def cb_cleanup_purge_cancel(callback: CallbackQuery):
+    if not await _callback_admin_ok(callback):
+        return
+    token = (callback.data or "").rsplit(":", 1)[-1]
+    _purge_confirmations.pop(token, None)
+    await answer_callback(callback, "Удаление отменено.")
+    await edit_callback_text(
+        callback,
+        "Удаление неактивных отменено. Данные не тронуты.",
+        reply_markup=None,
+    )
+
+
+@dp.callback_query(F.data.startswith("cleanup:purge:confirm:"))
+async def cb_cleanup_purge_confirm(callback: CallbackQuery):
+    if not await _callback_admin_ok(callback):
+        return
+    token = (callback.data or "").rsplit(":", 1)[-1]
+    pending = _purge_confirmations.pop(token, None)
+    if (
+        not pending
+        or now_msk().timestamp() - float(pending.get("created", 0))
+        > PURGE_CONFIRM_TTL_SECONDS
+    ):
+        await answer_callback(
+            callback,
+            "Кнопка уже неактивна: подтверждение истекло или удаление уже выполнено. "
+            "Вызови /cleanup purge заново.",
+            show_alert=True,
+        )
+        return
+    lock_key = f"cleanup-purge:{token}"
+    if not _try_lock_action(lock_key):
+        await answer_callback(callback, "Удаление уже выполняется, подожди пару секунд.", show_alert=True)
+        return
+    try:
+        backup_info = None
+        backup_failed = False
+        try:
+            backup_info = create_db_backup(db, reason="before-purge")
+        except Exception:
+            backup_failed = True
+            log.exception("Не удалось создать резервную копию перед /cleanup purge")
+        try:
+            result = db.purge_inactive_members(only_keys=set(pending.get("keys") or []))
+        except sqlite3.Error:
+            log.exception("Cleanup purge: ошибка БД при массовом удалении неактивных")
+            await answer_callback(
+                callback,
+                "Не удалось удалить данные из-за ошибки базы данных. Попробуй ещё раз чуть позже.",
+                show_alert=True,
+            )
+            return
+        count = int(result.get("count") or 0)
+        deleted = result.get("deleted") or {}
+        lines = ["<b>Массовое удаление неактивных</b>", ""]
+        if count:
+            lines.append(f"Удалено участников: <b>{count}</b>")
+            table_labels = [
+                ("members", "Записи участников"),
+                ("exclusions", "Исключения"),
+                ("excluded", "Старый список исключений"),
+                ("schedules", "Графики"),
+                ("schedule_history", "История графиков"),
+                ("schedule_expiry_state", "Уведомления о сроках"),
+                ("poll_votes", "Голоса в опросах"),
+                ("action_history", "Журнал действий"),
+            ]
+            for key, title in table_labels:
+                value = int(deleted.get(key) or 0)
+                if value:
+                    lines.append(f"• {title}: {value}")
+        else:
+            lines.append(
+                "Никого не удалено: записи уже удалены или снова стали активными."
+            )
+        if backup_info:
+            lines.append(
+                "\nПеред удалением создана резервная копия: "
+                f"<code>{html.escape(backup_info['filename'])}</code>"
+            )
+        elif backup_failed:
+            lines.append(
+                "\nРезервную копию перед удалением создать не удалось (подробности в логах)."
+            )
+        lines.append("Активные участники не затронуты.")
+        await answer_callback(callback, f"Удалено: {count}" if count else "Удалять нечего")
+        await edit_callback_text(callback, "\n".join(lines), reply_markup=None)
+        log.info(
+            "Массовое удаление неактивных: удалено=%d, исполнитель=%s",
+            count,
+            callback.from_user.id if callback.from_user else None,
+        )
+    finally:
+        _release_action_lock(lock_key)
+
+
+@dp.message(Command("cleanup"))
+async def cmd_cleanup(message: Message, command: Optional[CommandObject] = None):
+    if not await admin_only(message):
+        return
+    arg = ((command.args if command is not None else "") or "").strip().lower()
+    if not arg and message.text:
+        parts = message.text.split(maxsplit=1)
+        if len(parts) > 1:
+            arg = parts[1].strip().lower()
+    if arg == "purge":
+        await _start_cleanup_purge(message)
+        return
+    if arg:
+        await message.answer(
+            "Использование:\n"
+            "/cleanup — проверить участников и отметить вышедших неактивными\n"
+            "/cleanup purge — показать неактивных и удалить их данные после подтверждения"
+        )
         return
     try:
         members = db.list_members()
@@ -4620,9 +5068,16 @@ async def cmd_cleanup(message: Message):
             f"Записей без Telegram ID: {no_id} — их нельзя проверить через Telegram, "
             "они убраны из активных упоминаний"
         )
+    try:
+        inactive_count = len(db.list_inactive_members())
+    except sqlite3.Error:
+        inactive_count = 0
+    if inactive_count:
+        lines.append(f"Неактивных участников в базе: {inactive_count}")
     lines.append(
         "Записи, графики и история не удаляются физически. "
-        "Для полного удаления данных используй /delete_user @username или ID."
+        "Для полного удаления данных одного человека используй /delete_user @username или ID, "
+        "а для всех неактивных — /cleanup purge."
     )
     await message.answer("\n".join(lines))
 
@@ -5014,6 +5469,40 @@ async def scheduled_expiry_check():
     await notify_expired_schedules(reason="scheduled")
 
 
+async def scheduled_backup():
+    try:
+        info = create_db_backup(db, reason="auto")
+        log.info(
+            "Автобэкап базы: %s (%s), копий в папке: %d, удалено старых: %d",
+            info["filename"],
+            format_bytes(info["size"]),
+            info["kept"],
+            info["removed"],
+        )
+    except Exception:
+        log.exception("Ошибка автобэкапа базы данных")
+
+
+async def startup_backup_if_needed():
+    """Создаёт стартовую копию, если свежего бэкапа нет (реже раза в ~20 часов)."""
+    try:
+        backups = list_db_backups(db)
+        if backups:
+            latest = datetime.fromtimestamp(backups[0].stat().st_mtime, tz=TIMEZONE)
+            if now_msk() - latest < timedelta(hours=20):
+                return None
+        info = create_db_backup(db, reason="startup")
+        log.info(
+            "Стартовый автобэкап базы: %s (%s)",
+            info["filename"],
+            format_bytes(info["size"]),
+        )
+        return info
+    except Exception:
+        log.exception("Ошибка стартового автобэкапа базы данных")
+        return None
+
+
 def add_scheduler_jobs(sched: AsyncIOScheduler):
     """Регистрирует все задания с replace_existing, чтобы исключить дубли."""
     sched.add_job(
@@ -5044,6 +5533,15 @@ def add_scheduler_jobs(sched: AsyncIOScheduler):
         max_instances=1,
         misfire_grace_time=3600,
     )
+    sched.add_job(
+        scheduled_backup,
+        CronTrigger(hour=BACKUP_HOUR, minute=BACKUP_MINUTE, timezone=TIMEZONE),
+        id="daily_backup",
+        replace_existing=True,
+        coalesce=True,
+        max_instances=1,
+        misfire_grace_time=3600,
+    )
 
 
 async def main():
@@ -5062,7 +5560,8 @@ async def main():
         BotCommand(command="excluded", description="Показать список исключений"),
         BotCommand(command="forget", description="Убрать участника из списка упоминаний"),
         BotCommand(command="delete_user", description="Навсегда удалить все данные участника"),
-        BotCommand(command="cleanup", description="Отметить вышедших неактивными и очистить список"),
+        BotCommand(command="cleanup", description="Проверить участников; purge — удалить неактивных"),
+        BotCommand(command="backup", description="Создать резервную копию базы данных"),
         BotCommand(command="members", description="Показать размер списка участников"),
         BotCommand(command="reminder_on", description="Включить напоминания о голосовании"),
         BotCommand(command="reminder_off", description="Выключить напоминания о голосовании"),
@@ -5104,7 +5603,17 @@ async def main():
         minute,
     )
     log.info("Schedule expiry job: daily at 00:00:05 Europe/Moscow + startup catch-up")
+    log.info(
+        "DB backup job: daily at %02d:%02d Europe/Moscow, keep=%d",
+        BACKUP_HOUR,
+        BACKUP_MINUTE,
+        BACKUP_KEEP,
+    )
     try:
+        try:
+            await startup_backup_if_needed()
+        except Exception:
+            log.exception("Ошибка стартовой проверки резервных копий")
         try:
             await send_reminder_for_today(reason="startup")
         except Exception:

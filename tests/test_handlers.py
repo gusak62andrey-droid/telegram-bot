@@ -74,6 +74,8 @@ async def test_start_help_private_and_groups(use_db, fsm):
     assert "Для всех участников" in group_msg.last_text
     assert "Для администраторов" in group_msg.last_text
     assert "/start" in group_msg.last_text
+    assert "/backup" in group_msg.last_text
+    assert "/cleanup purge" in group_msg.last_text
 
     report_msg = FakeMessage(text="/help", user=user, chat=FakeChat(REPORT_CHAT_ID, ChatType.SUPERGROUP))
     await main.cmd_start_help(report_msg, fsm(user.id))
@@ -1199,3 +1201,110 @@ async def test_cleanup_removes_placeholders_and_ghost_exclusions_from_mentions(
     assert "@stay_user" in mentions
     assert "@karmatxs" not in mentions
     assert all(m["user_id"] is not None for m in db.list_members())
+
+
+def _group_admin_callback(user, data):
+    cb = FakeCallbackQuery(user, data, chat_type=ChatType.SUPERGROUP)
+    cb.message.chat = FakeChat(CHAT_ID, ChatType.SUPERGROUP)
+    return cb
+
+
+async def test_backup_command_creates_copy_and_checks_admin(use_db, monkeypatch):
+    db = use_db
+    monkeypatch.setattr(main, "bot", FakeBot())
+
+    async def fake_is_admin(uid, chat_id):
+        return uid == 900
+
+    monkeypatch.setattr(main, "is_chat_admin", fake_is_admin)
+    admin = FakeUser(900, "admin", "Админ")
+    msg = FakeMessage(text="/backup", user=admin, chat=FakeChat(CHAT_ID, ChatType.SUPERGROUP))
+    await main.cmd_backup(msg)
+    text = msg.last_text
+    assert "Резервная копия создана" in text
+    assert "Автобэкап: каждый день в 04:00 МСК" in text
+    backups = main.list_db_backups(db)
+    assert len(backups) == 1
+    assert backups[0].name.endswith("-manual.sqlite3")
+    assert backups[0].name in text
+
+    # Не-админ не может создавать резервные копии.
+    outer = FakeUser(901, "member", "Участник")
+    outer_msg = FakeMessage(text="/backup", user=outer, chat=FakeChat(CHAT_ID, ChatType.SUPERGROUP))
+    await main.cmd_backup(outer_msg)
+    assert "только администраторам" in outer_msg.last_text
+    assert len(main.list_db_backups(db)) == 1
+
+
+async def test_cleanup_purge_shows_list_requires_confirm_and_deletes_only_inactive(
+    use_db, monkeypatch
+):
+    db = use_db
+    main._purge_confirmations.clear()
+    monkeypatch.setattr(main, "bot", FakeBot())
+
+    async def fake_is_admin(uid, chat_id):
+        return uid == 900
+
+    monkeypatch.setattr(main, "is_chat_admin", fake_is_admin)
+    admin = FakeUser(900, "admin", "Админ")
+    db.register_telegram_user(9501, "active_keep", "Активный", None)
+    db.replace_schedule(
+        9501, [ParsedScheduleEntry(today(), "22:00", "работа")], now=dt_days(0, 0, 5)
+    )
+    db.register_telegram_user(9502, "gone_one", "Ушедший", None)
+    db.register_telegram_user(9503, "gone_two", "Второй", None)
+    db.deactivate_member(9502, "gone_one", "Ушедший", None, source="cleanup", action="member_leave")
+    db.deactivate_member(9503, "gone_two", "Второй", None, source="cleanup", action="member_leave")
+
+    start_msg = FakeMessage(
+        text="/cleanup purge",
+        user=admin,
+        chat=FakeChat(CHAT_ID, ChatType.SUPERGROUP),
+    )
+    await main.cmd_cleanup(start_msg, SimpleNamespace(args="purge"))
+    text = start_msg.last_text
+    assert "Удалить неактивных участников безвозвратно?" in text
+    assert "Найдено неактивных участников: <b>2</b>" in text
+    assert "Ушедший (@gone_one)" in text and "Второй (@gone_two)" in text
+    assert "@active_keep" not in text
+    confirm_data = button_data(start_msg.last_markup, "Удалить навсегда (2)")
+    cancel_data = button_data(start_msg.last_markup, "Отмена")
+    # До подтверждения данные не удалены.
+    assert db.get_member(9502) is not None and db.get_member(9503) is not None
+
+    # Не-админ не может подтвердить удаление.
+    non_admin_cb = _group_admin_callback(FakeUser(901, "member", "Участник"), confirm_data)
+    await main.cb_cleanup_purge_confirm(non_admin_cb)
+    assert "только администраторам" in non_admin_cb.last_answer["text"]
+    assert db.get_member(9502) is not None
+
+    # Отмена оставляет данные на месте.
+    cancel_cb = _group_admin_callback(admin, cancel_data)
+    await main.cb_cleanup_purge_cancel(cancel_cb)
+    assert "отменено" in cancel_cb.last_edit["text"]
+    assert db.get_member(9502) is not None and db.get_member(9503) is not None
+
+    # Повторный запуск и подтверждение: удаляются только неактивные, активный остаётся.
+    start2 = FakeMessage(
+        text="/cleanup purge",
+        user=admin,
+        chat=FakeChat(CHAT_ID, ChatType.SUPERGROUP),
+    )
+    await main.cmd_cleanup(start2, SimpleNamespace(args="purge"))
+    confirm2 = button_data(start2.last_markup, "Удалить навсегда (2)")
+    confirm_cb = _group_admin_callback(admin, confirm2)
+    await main.cb_cleanup_purge_confirm(confirm_cb)
+    result_text = confirm_cb.last_edit["text"]
+    assert "Удалено участников: <b>2</b>" in result_text
+    assert "создана резервная копия" in result_text
+    assert "Активные участники не затронуты." in result_text
+    assert db.get_member(9502) is None and db.get_member(9503) is None
+    assert db.get_member(9501) is not None and len(db.get_schedule(9501)) == 1
+    assert any(p.name.endswith("-before-purge.sqlite3") for p in main.list_db_backups(db))
+
+    # Повторное нажатие на ту же кнопку ничего не удаляет.
+    again_cb = _group_admin_callback(admin, confirm2)
+    await main.cb_cleanup_purge_confirm(again_cb)
+    assert "неактивна" in again_cb.last_answer["text"]
+    assert db.get_member(9501) is not None

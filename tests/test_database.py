@@ -471,6 +471,104 @@ def test_purge_user_removes_all_traces_but_keeps_other_users(use_db):
 
 
 # ---------------------------------------------------------------------------
+# Резервные копии и массовое удаление неактивных
+# ---------------------------------------------------------------------------
+
+
+def test_create_db_backup_copies_data_and_rotates(use_db, tmp_path, monkeypatch):
+    db = use_db
+    db.register_telegram_user(7001, "backup_user", "Копия", None)
+    info = main.create_db_backup(
+        db,
+        reason="Manual Test",
+        keep=2,
+        now=datetime(2026, 12, 30, 4, 0, 0, tzinfo=main.TIMEZONE),
+    )
+    path = Path(info["path"])
+    assert path.exists()
+    assert path.parent == tmp_path / "backups"
+    assert info["filename"] == "test-20261230-040000-manual-test.sqlite3"
+    assert info["dir"] == str(tmp_path / "backups")
+    assert info["size"] == path.stat().st_size > 0
+    assert info["kept"] == 1 and info["removed"] == 0
+
+    con = sqlite3.connect(path)
+    try:
+        assert con.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert con.execute("SELECT COUNT(*) FROM members").fetchone()[0] == db.conn.execute(
+            "SELECT COUNT(*) FROM members"
+        ).fetchone()[0]
+        assert con.execute(
+            "SELECT username FROM members WHERE user_id=7001"
+        ).fetchone()[0] == "backup_user"
+    finally:
+        con.close()
+
+    # Посторонний файл в папке бэкапов не трогается.
+    foreign = tmp_path / "backups" / "keep-me.sqlite3"
+    foreign.write_bytes(b"not a backup")
+
+    # Ротация оставляет только keep последних копий.
+    for minute in (1, 2, 3):
+        main.create_db_backup(
+            db,
+            reason="auto",
+            keep=2,
+            now=datetime(2026, 12, 30, 4, minute, 0, tzinfo=main.TIMEZONE),
+        )
+    backups = main.list_db_backups(db)
+    assert [p.name for p in backups] == [
+        "test-20261230-040300-auto.sqlite3",
+        "test-20261230-040200-auto.sqlite3",
+    ]
+    assert foreign.exists()
+    # Слишком старое имя с тем же timestamp получает суффикс, а не перезаписывает файл.
+    again = main.create_db_backup(
+        db,
+        reason="auto",
+        keep=2,
+        now=datetime(2026, 12, 30, 4, 3, 0, tzinfo=main.TIMEZONE),
+    )
+    assert again["filename"] == "test-20261230-040300-auto-2.sqlite3"
+    assert len(main.list_db_backups(db)) == 2
+
+
+def test_purge_inactive_members_only_removes_inactive_and_selected(use_db):
+    db = use_db
+    now = datetime(2026, 12, 27, 10, 0, 0, tzinfo=main.TIMEZONE)
+    db.register_telegram_user(7101, "active_user", "Активный", None)
+    db.register_telegram_user(7102, "gone_one", "Ушедший1", None)
+    db.replace_schedule(7102, [ParsedScheduleEntry(date(2026, 12, 28), "22:00", None)], now=now)
+    db.record_vote("poll-purge", 7102, "gone_one", "Ушедший1", [0])
+    db.log_action(user_id=7102, username="gone_one", first_name="Ушедший1", action="exclude")
+    db.deactivate_member(7102, "gone_one", "Ушедший1", None, source="cleanup", action="member_leave")
+    db.register_telegram_user(7103, "gone_two", "Ушедший2", None)
+    db.deactivate_member(7103, "gone_two", "Ушедший2", None, source="cleanup", action="member_leave")
+    db.register_telegram_user(7104, "stay_inactive", "Остаётся неактивным", None)
+    db.deactivate_member(7104, "stay_inactive", "Остаётся неактивным", None, source="cleanup", action="member_leave")
+    db.replace_schedule(7101, [ParsedScheduleEntry(date(2026, 12, 28), "21:00", "работа")], now=now)
+
+    # Удаляем только выбранные неактивные ключи (как при подтверждении /cleanup purge).
+    partial = db.purge_inactive_members(only_keys={(7102, "gone_one")})
+    assert partial["count"] == 1
+    assert partial["deleted"]["members"] == 1
+    assert partial["deleted"]["schedules"] == 1
+    assert partial["deleted"]["poll_votes"] == 1
+    assert db.get_member(7102) is None
+    assert db.get_member(7103) is not None
+    assert db.get_member(7101) is not None and len(db.get_schedule(7101)) == 1
+
+    # Без ограничений удаляются все оставшиеся неактивные, активные не трогаются.
+    result = db.purge_inactive_members()
+    assert result["count"] == 2
+    assert {u["user_id"] for u in result["users"]} == {7103, 7104}
+    assert db.get_member(7103) is None and db.get_member(7104) is None
+    assert db.get_member(7101) is not None
+    assert len(db.get_schedule(7101)) == 1
+    assert db.list_inactive_members() == []
+
+
+# ---------------------------------------------------------------------------
 # Миграция старых баз
 # ---------------------------------------------------------------------------
 

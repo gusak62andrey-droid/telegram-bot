@@ -1,5 +1,6 @@
 import io
 import logging
+import os
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 
@@ -418,7 +419,7 @@ def test_add_scheduler_jobs_ids_replace_existing_and_timezone(use_db, monkeypatc
     sched = FakeScheduler()
     main.add_scheduler_jobs(sched)
     main.add_scheduler_jobs(sched)  # повторный вызов не создаёт дублей
-    assert set(sched.jobs) == {"daily_poll", "daily_reminder", "schedule_expiry"}
+    assert set(sched.jobs) == {"daily_poll", "daily_reminder", "schedule_expiry", "daily_backup"}
     for job_id, job in sched.jobs.items():
         assert job["replace_existing"] is True
         assert job["max_instances"] == 1
@@ -427,16 +428,46 @@ def test_add_scheduler_jobs_ids_replace_existing_and_timezone(use_db, monkeypatc
     assert str(sched.jobs["daily_poll"]["trigger"]) == "cron[hour='17', minute='0']"
     assert str(sched.jobs["daily_reminder"]["trigger"]) == "cron[hour='17', minute='25']"
     assert str(sched.jobs["schedule_expiry"]["trigger"]) == "cron[hour='0', minute='0', second='5']"
+    assert str(sched.jobs["daily_backup"]["trigger"]) == "cron[hour='4', minute='0']"
     assert sched.jobs["daily_poll"]["func"] is main.scheduled_poll
     assert sched.jobs["daily_reminder"]["func"] is main.scheduled_reminder
     assert sched.jobs["schedule_expiry"]["func"] is main.scheduled_expiry_check
+    assert sched.jobs["daily_backup"]["func"] is main.scheduled_backup
 
     # Изменённое время напоминания попадает в задание.
     use_db.set_setting("reminder_time", "09:45")
     monkeypatch.setattr(main, "scheduler", sched)
     main.reschedule_reminder_job()
     assert str(sched.jobs["daily_reminder"]["trigger"]) == "cron[hour='9', minute='45']"
-    assert len(sched.jobs) == 3
+    assert len(sched.jobs) == 4
+
+
+async def test_startup_and_scheduled_backup_create_and_skip_recent(use_db, monkeypatch):
+    monkeypatch.setattr(main, "db", use_db)
+    t0 = datetime(2026, 12, 30, 4, 0, 0, tzinfo=TIMEZONE)
+    monkeypatch.setattr(main, "now_msk", lambda: t0)
+
+    first = await main.startup_backup_if_needed()
+    assert first is not None and os.path.exists(first["path"])
+    assert first["filename"].endswith("-startup.sqlite3")
+    # Свежая копия есть — повторный старт не плодит файлы.
+    assert await main.startup_backup_if_needed() is None
+
+    # Плановая задача создаёт копию с пометкой auto и соблюдает ротацию.
+    await main.scheduled_backup()
+    names = [p.name for p in main.list_db_backups(use_db)]
+    assert any(name.endswith("-auto.sqlite3") for name in names)
+    assert len(names) == 2
+
+    # Спустя сутки старт снова делает копию.
+    monkeypatch.setattr(main, "now_msk", lambda: t0 + timedelta(days=1))
+    # Сдвигаем mtime старой копии в прошлое, как будто она сделана сутки назад.
+    for path in main.list_db_backups(use_db):
+        stamp = (t0 - timedelta(days=1)).timestamp()
+        os.utime(path, (stamp, stamp))
+    again = await main.startup_backup_if_needed()
+    assert again is not None
+    assert len(main.list_db_backups(use_db)) == 3
 
 
 # ---------------------------------------------------------------------------
