@@ -79,6 +79,10 @@ REMINDER_HOUR_DEFAULT = int(os.getenv("REMINDER_HOUR", "17"))
 REMINDER_MINUTE_DEFAULT = int(os.getenv("REMINDER_MINUTE", "25"))
 REPORT_HOUR_DEFAULT = 16
 REPORT_MINUTE_DEFAULT = 30
+SCHEDULE_REMINDER_HOUR_DEFAULT = 12
+SCHEDULE_REMINDER_MINUTE_DEFAULT = 0
+MEMBERSHIP_SYNC_HOUR = 11
+MEMBERSHIP_SYNC_MINUTE = 0
 MENTION_CHUNK_LIMIT = 3500
 BACKUP_HOUR = 4
 BACKUP_MINUTE = 0
@@ -270,6 +274,10 @@ GROUP_HELP_TEXT = (
     "/schedule_report завтра — отчёт на завтра\n"
     "/schedule_report 28.12.2026 — отчёт на конкретную дату\n"
     "/schedule_remind [дата] — напомнить в ЛС тем, у кого нет графика (по умолчанию на завтра; повторно в тот же день не шлёт)\n"
+    "/schedule_remind_on — включить ежедневное автонапоминание о графике на завтра\n"
+    "/schedule_remind_off — выключить автонапоминание о графике\n"
+    "/schedule_remind_time 12:00 — время автонапоминания о графике (МСК)\n"
+    "/schedule_remind_status — состояние автонапоминания о графике\n"
     "/report_on — включить ежедневный автоотчёт на завтра в отчётную группу\n"
     "/report_off — выключить автоотчёт\n"
     "/report_time 16:30 — время автоотчёта на завтра (МСК)\n"
@@ -285,7 +293,7 @@ GROUP_HELP_TEXT = (
     "/exclude @username или ID — не упоминать и не включать в отчёты (можно ответом на сообщение)\n"
     "/include @username или ID — вернуть в учёт\n"
     "/forget @username или ID — убрать из упоминаний; вернётся, если снова напишет в группу или проголосует\n"
-    "/cleanup — проверить участников, отметить вышедших неактивными и убрать устаревшие записи\n"
+    "/cleanup — проверить участников, отметить вышедших неактивными и убрать устаревшие записи (автосверка также идёт ежедневно в 11:00 МСК)\n"
     "/cleanup purge — показать неактивных и удалить их данные после подтверждения (навсегда)\n"
     "/delete_user @username или ID — навсегда удалить все данные о человеке (можно ответом на сообщение)\n\n"
     "<b>Резервные копии</b>\n"
@@ -324,6 +332,7 @@ SOURCE_LABELS = {
     "admin_command": "команда администратора в основной группе",
     "schedule_dm": "проверка членства при работе с графиком",
     "cleanup": "проверка команды /cleanup",
+    "membership_sync": "автоматическая сверка состава",
     "dm": "личный диалог с ботом",
 }
 
@@ -1979,6 +1988,14 @@ class Database:
         raw = self.get_setting("report_time")
         parsed = parse_hhmm(raw) if raw else None
         return parsed or (REPORT_HOUR_DEFAULT, REPORT_MINUTE_DEFAULT)
+
+    def schedule_remind_enabled(self) -> bool:
+        return (self.get_setting("schedule_remind_enabled") or "0") == "1"
+
+    def get_schedule_remind_time(self):
+        raw = self.get_setting("schedule_remind_time")
+        parsed = parse_hhmm(raw) if raw else None
+        return parsed or (SCHEDULE_REMINDER_HOUR_DEFAULT, SCHEDULE_REMINDER_MINUTE_DEFAULT)
 
     def set_template(self, question, options, remaining=None):
         data = {"question": question, "options": options, "remaining": remaining}
@@ -3822,6 +3839,8 @@ dp = Dispatcher(storage=MemoryStorage())
 scheduler: Optional[AsyncIOScheduler] = None
 _expiry_lock = asyncio.Lock()
 _auto_report_lock = asyncio.Lock()
+_schedule_remind_lock = asyncio.Lock()
+_membership_sync_lock = asyncio.Lock()
 _purge_confirmations: dict[str, dict] = {}
 
 
@@ -5454,6 +5473,10 @@ async def cmd_status(message: Message):
         reminder_state = "включены" if db.reminder_enabled() else "выключены"
         report_hour, report_minute = db.get_report_time()
         report_state = "включён" if db.report_enabled() else "выключен"
+        schedule_remind_hour, schedule_remind_minute = db.get_schedule_remind_time()
+        schedule_remind_state = (
+            "включено" if db.schedule_remind_enabled() else "выключено"
+        )
         active_count = len(db.list_members())
         excluded_count = len(db.list_excluded())
     except sqlite3.Error:
@@ -5468,6 +5491,9 @@ async def cmd_status(message: Message):
         f"Исключений: {excluded_count}\n"
         f"Напоминания: {reminder_state}, время {hour:02d}:{minute:02d} МСК\n"
         f"Автоотчёт на завтра: {report_state}, время {report_hour:02d}:{report_minute:02d} МСК\n"
+        f"Автонапоминание о графике на завтра: {schedule_remind_state}, "
+        f"время {schedule_remind_hour:02d}:{schedule_remind_minute:02d} МСК\n"
+        f"Автосверка состава: ежедневно в {MEMBERSHIP_SYNC_HOUR:02d}:{MEMBERSHIP_SYNC_MINUTE:02d} МСК + при запуске\n"
         "Проверка сроков графиков: ежедневно в 00:00 МСК + при запуске\n"
         f"Автобэкапы базы: ежедневно в {BACKUP_HOUR:02d}:{BACKUP_MINUTE:02d} МСК, "
         f"хранятся последние {BACKUP_KEEP} копий\n"
@@ -5823,6 +5849,101 @@ async def cb_cleanup_purge_confirm(callback: CallbackQuery):
         _release_action_lock(lock_key)
 
 
+async def sync_membership_with_telegram(
+    *,
+    actor: Any = None,
+    source: str = "cleanup",
+    reason: str = "manual",
+) -> dict:
+    """Сверяет активных участников с составом основной группы через Telegram.
+
+    Вышедшие и исключённые помечаются неактивными без удаления записи, графика
+    и истории. Также убираются placeholder-ы без Telegram ID и устаревшие
+    username-only исключения из legacy/seed. Ошибки Telegram не меняют статус
+    конкретного участника, чтобы временный сбой не выкинул человека из отчёта.
+    """
+    members = db.list_members()
+    checked = 0
+    deactivated = 0
+    placeholder_deactivated = 0
+    removed_exclusions = 0
+    errors = 0
+    no_id = 0
+    removed_labels: list[str] = []
+
+    # 1. Стартовые записи без Telegram ID убираем из упоминаний (без физического удаления).
+    try:
+        archived = db.cleanup_placeholder_members(actor=actor)
+        placeholder_deactivated = len(archived)
+    except sqlite3.Error:
+        errors += 1
+        log.exception("Cleanup: ошибка БД при деактивации записей без Telegram ID")
+
+    # 2. Устаревшие username-only исключения из legacy/seed без участника удаляем.
+    try:
+        ghosts = db.cleanup_ghost_exclusions()
+        removed_exclusions = len(ghosts)
+    except sqlite3.Error:
+        errors += 1
+        log.exception("Cleanup: ошибка БД при очистке устаревших исключений")
+
+    # 3. Проверяем через Telegram участников с Telegram ID.
+    details = (
+        "Проверка /cleanup: участник не состоит в основной группе. "
+        "Запись, график и история сохранены."
+        if reason == "manual"
+        else "Автоматическая сверка состава: участник не состоит в основной группе. "
+        "Запись, график и история сохранены."
+    )
+    for member in members:
+        uid = member["user_id"]
+        if uid is None:
+            no_id += 1
+            continue
+        checked += 1
+        try:
+            chat_member = await bot.get_chat_member(CHAT_ID, uid)
+        except Exception as exc:
+            errors += 1
+            log.warning("Cleanup (%s): cannot check user id=%s: %s", reason, uid, redact_token(exc))
+            continue
+        if is_chat_member_active(chat_member):
+            continue
+        try:
+            result = db.deactivate_member(
+                uid,
+                member["username"],
+                member["first_name"],
+                member["last_name"],
+                source=source,
+                action="member_leave",
+                actor=actor,
+                details=details,
+            )
+        except sqlite3.Error:
+            errors += 1
+            log.exception("Cleanup: ошибка БД при деактивации user_id=%s", uid)
+            continue
+        if result.get("changed"):
+            deactivated += 1
+            label = (
+                f"@{member['username']}"
+                if member["username"]
+                else (member["first_name"] or str(uid))
+            )
+            removed_labels.append(label)
+
+    return {
+        "checked": checked,
+        "deactivated": deactivated,
+        "placeholder_deactivated": placeholder_deactivated,
+        "removed_exclusions": removed_exclusions,
+        "errors": errors,
+        "no_id": no_id,
+        "removed_labels": removed_labels,
+    }
+
+
 @dp.message(Command("cleanup"))
 async def cmd_cleanup(message: Message, command: Optional[CommandObject] = None):
     if not await admin_only(message):
@@ -5843,75 +5964,22 @@ async def cmd_cleanup(message: Message, command: Optional[CommandObject] = None)
         )
         return
     try:
-        members = db.list_members()
+        result = await sync_membership_with_telegram(
+            actor=message.from_user, source="cleanup", reason="manual"
+        )
     except sqlite3.Error:
         log.exception("Cleanup: ошибка БД при чтении участников")
         await message.answer(
             "Не удалось прочитать список участников из-за ошибки базы данных. Попробуй ещё раз чуть позже."
         )
         return
-    checked = 0
-    deactivated = 0
-    placeholder_deactivated = 0
-    removed_exclusions = 0
-    errors = 0
-    no_id = 0
-    removed_labels = []
-
-    # 1. Стартовые записи без Telegram ID убираем из упоминаний (без физического удаления).
-    try:
-        archived = db.cleanup_placeholder_members(actor=message.from_user)
-        placeholder_deactivated = len(archived)
-    except sqlite3.Error:
-        errors += 1
-        log.exception("Cleanup: ошибка БД при деактивации записей без Telegram ID")
-
-    # 2. Устаревшие username-only исключения из legacy/seed без участника удаляем.
-    try:
-        ghosts = db.cleanup_ghost_exclusions()
-        removed_exclusions = len(ghosts)
-    except sqlite3.Error:
-        errors += 1
-        log.exception("Cleanup: ошибка БД при очистке устаревших исключений")
-
-    # 3. Проверяем через Telegram участников с Telegram ID.
-    for member in members:
-        uid = member["user_id"]
-        if uid is None:
-            no_id += 1
-            continue
-        checked += 1
-        try:
-            chat_member = await bot.get_chat_member(CHAT_ID, uid)
-        except Exception as exc:
-            errors += 1
-            log.warning("Cleanup: cannot check user id=%s: %s", uid, redact_token(exc))
-            continue
-        if is_chat_member_active(chat_member):
-            continue
-        try:
-            result = db.deactivate_member(
-                uid,
-                member["username"],
-                member["first_name"],
-                member["last_name"],
-                source="cleanup",
-                action="member_leave",
-                actor=message.from_user,
-                details="Проверка /cleanup: участник не состоит в основной группе. Запись, график и история сохранены.",
-            )
-        except sqlite3.Error:
-            errors += 1
-            log.exception("Cleanup: ошибка БД при деактивации user_id=%s", uid)
-            continue
-        if result.get("changed"):
-            deactivated += 1
-            label = (
-                f"@{member['username']}"
-                if member["username"]
-                else (member["first_name"] or str(uid))
-            )
-            removed_labels.append(html.escape(label))
+    checked = result["checked"]
+    deactivated = result["deactivated"]
+    placeholder_deactivated = result["placeholder_deactivated"]
+    removed_exclusions = result["removed_exclusions"]
+    errors = result["errors"]
+    no_id = result["no_id"]
+    removed_labels = [html.escape(label) for label in result["removed_labels"]]
     lines = [
         "<b>Проверка участников</b>",
         f"Проверено по Telegram ID: {checked}",
@@ -5939,6 +6007,67 @@ async def cmd_cleanup(message: Message, command: Optional[CommandObject] = None)
         "а для всех неактивных — /cleanup purge."
     )
     await message.answer("\n".join(lines))
+
+
+async def scheduled_membership_sync(reason: str = "scheduled") -> bool:
+    """Ежедневная автоматическая сверка состава основной группы через Telegram."""
+    if _membership_sync_lock.locked():
+        log.info("Membership sync skipped (%s): already running", reason)
+        return False
+    async with _membership_sync_lock:
+        try:
+            date_key = today_key()
+            if db.get_setting("last_membership_sync_date") == date_key:
+                log.info(
+                    "Membership sync skipped (%s): already done for %s",
+                    reason,
+                    date_key,
+                )
+                return False
+            result = await sync_membership_with_telegram(
+                source="membership_sync", reason=reason
+            )
+            db.set_setting("last_membership_sync_date", date_key)
+            log.info(
+                "Membership sync finished (%s): checked=%d deactivated=%d "
+                "placeholders=%d ghost_exclusions=%d errors=%d no_id=%d",
+                reason,
+                result["checked"],
+                result["deactivated"],
+                result["placeholder_deactivated"],
+                result["removed_exclusions"],
+                result["errors"],
+                result["no_id"],
+            )
+            return True
+        except sqlite3.Error:
+            log.exception("Ошибка БД при автоматической сверке состава")
+        except Exception:
+            log.exception("Не удалось выполнить автоматическую сверку состава")
+        return False
+
+
+async def startup_membership_sync_if_needed() -> bool:
+    """Догоняет ежедневную сверку состава, если время прошло и сегодня её не было."""
+    try:
+        now = now_msk()
+        scheduled = now.replace(
+            hour=MEMBERSHIP_SYNC_HOUR,
+            minute=MEMBERSHIP_SYNC_MINUTE,
+            second=0,
+            microsecond=0,
+        )
+        if now < scheduled:
+            return False
+        if db.get_setting("last_membership_sync_date") == today_key():
+            return False
+        return await scheduled_membership_sync(reason="startup")
+    except sqlite3.Error:
+        log.exception("Ошибка БД при стартовой проверке сверки состава")
+        return False
+    except Exception:
+        log.exception("Ошибка стартовой проверки сверки состава")
+        return False
 
 
 @dp.message(Command("reminder_on"))
@@ -6223,31 +6352,8 @@ async def cmd_schedule_report(message: Message, command: CommandObject):
         )
 
 
-@dp.message(Command("schedule_remind"))
-async def cmd_schedule_remind(message: Message, command: CommandObject):
-    if not await admin_only(message):
-        return
-    target_date, error = parse_remind_date(command.args or "")
-    if error or target_date is None:
-        await message.answer(html.escape(error or "Не удалось понять дату."))
-        return
-    try:
-        members = _no_schedule_members(db, target_date)
-    except sqlite3.Error:
-        log.exception("Ошибка БД при поиске участников без графика на %s", target_date.isoformat())
-        await message.answer(
-            "Не удалось получить список участников без графика из-за ошибки базы данных. "
-            "Попробуй ещё раз чуть позже."
-        )
-        return
-    if not members:
-        await message.answer(
-            f"У всех активных участников уже есть график на {format_date_ru(target_date)} — "
-            "напоминать некому."
-        )
-        return
-
-    reminder_text = (
+def _schedule_reminder_text(target_date: date) -> str:
+    return (
         f"Привет! У тебя пока нет графика на {format_date_ru(target_date)}.\n\n"
         "Пожалуйста, открой этот чат со мной, нажми /start и отправь график. "
         "Например:\n"
@@ -6255,6 +6361,23 @@ async def cmd_schedule_remind(message: Message, command: CommandObject):
         "Причина: ...\n\n"
         "Если причина не указана — ничего страшного, просто напиши время."
     )
+
+
+def _schedule_remind_logic_text() -> str:
+    return (
+        "Логика автонапоминания: каждый день в заданное время бот проверяет активных "
+        "неисключённых участников с Telegram ID, у которых нет графика на завтра, "
+        "и присылает им напоминание в ЛС. Проголосовавшие за отсутствие "
+        "(«Беру выходной», «Не смогу быть» и т.п.) напоминание не получают. "
+        "Повторно одному человеку на одну дату напоминание не отправляется; "
+        "заблокировавшие бота не получают спам."
+    )
+
+
+async def _send_schedule_reminders_locked(target_date: date, reason: str = "manual") -> dict:
+    """Рассылает напоминания без графика. Вызывать под _schedule_remind_lock."""
+    members = _no_schedule_members(db, target_date)
+    reminder_text = _schedule_reminder_text(target_date)
     sent = blocked = failed = already = 0
     target_key = target_date.isoformat()
     for member in members:
@@ -6312,32 +6435,283 @@ async def cmd_schedule_remind(message: Message, command: CommandObject):
                 log.exception("Не удалось сохранить статус напоминания user_id=%s", uid)
             sent += 1
     log.info(
-        "Schedule reminders for %s: total=%d sent=%d already=%d blocked=%d failed=%d",
+        "Schedule reminders for %s (%s): total=%d sent=%d already=%d blocked=%d failed=%d",
         target_date.isoformat(),
+        reason,
         len(members),
         sent,
         already,
         blocked,
         failed,
     )
+    return {
+        "total": len(members),
+        "sent": sent,
+        "blocked": blocked,
+        "failed": failed,
+        "already": already,
+    }
+
+
+async def scheduled_schedule_remind(reason: str = "scheduled") -> bool:
+    """Ежедневное автонапоминание о графике на завтра."""
+    if _schedule_remind_lock.locked():
+        log.info("Auto schedule reminder skipped (%s): already running", reason)
+        return False
+    async with _schedule_remind_lock:
+        try:
+            if not db.schedule_remind_enabled():
+                log.info("Auto schedule reminder skipped (%s): disabled", reason)
+                return False
+            date_key = today_key()
+            if db.get_setting("last_auto_schedule_remind_date") == date_key:
+                log.info(
+                    "Auto schedule reminder skipped (%s): already done for %s",
+                    reason,
+                    date_key,
+                )
+                return False
+            target_date = today_msk() + timedelta(days=1)
+            stats = await _send_schedule_reminders_locked(target_date, reason=reason)
+            if stats["failed"] == 0:
+                db.set_setting("last_auto_schedule_remind_date", date_key)
+            else:
+                log.warning(
+                    "Auto schedule reminder for %s had %d failed sends; "
+                    "will retry on next startup/time change",
+                    date_key,
+                    stats["failed"],
+                )
+            log.info(
+                "Auto schedule reminder finished (%s): date=%s total=%d sent=%d "
+                "already=%d blocked=%d failed=%d",
+                reason,
+                target_date.isoformat(),
+                stats["total"],
+                stats["sent"],
+                stats["already"],
+                stats["blocked"],
+                stats["failed"],
+            )
+            return True
+        except sqlite3.Error:
+            log.exception("Ошибка БД при автонапоминании о графике")
+        except Exception:
+            log.exception("Не удалось выполнить автонапоминание о графике")
+        return False
+
+
+def reschedule_schedule_remind_job():
+    if scheduler is None:
+        return
+    try:
+        hour, minute = db.get_schedule_remind_time()
+    except sqlite3.Error:
+        log.exception(
+            "Не удалось перепланировать автонапоминание о графике: ошибка чтения времени из БД"
+        )
+        return
+    scheduler.add_job(
+        scheduled_schedule_remind,
+        CronTrigger(hour=hour, minute=minute, timezone=TIMEZONE),
+        id="daily_schedule_remind",
+        replace_existing=True,
+        coalesce=True,
+        max_instances=1,
+        misfire_grace_time=3600,
+    )
+
+
+async def startup_schedule_remind_if_needed() -> bool:
+    """Догоняет автонапоминание о графике, если включено, время прошло и сегодня не было."""
+    try:
+        if not db.schedule_remind_enabled():
+            return False
+        hour, minute = db.get_schedule_remind_time()
+        now = now_msk()
+        scheduled = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if now < scheduled:
+            return False
+        if db.get_setting("last_auto_schedule_remind_date") == today_key():
+            return False
+        return await scheduled_schedule_remind(reason="startup")
+    except sqlite3.Error:
+        log.exception("Ошибка БД при стартовой проверке автонапоминания о графике")
+        return False
+    except Exception:
+        log.exception("Ошибка стартовой проверки автонапоминания о графике")
+        return False
+
+
+@dp.message(Command("schedule_remind"))
+async def cmd_schedule_remind(message: Message, command: CommandObject):
+    if not await admin_only(message):
+        return
+    target_date, error = parse_remind_date(command.args or "")
+    if error or target_date is None:
+        await message.answer(html.escape(error or "Не удалось понять дату."))
+        return
+    try:
+        async with _schedule_remind_lock:
+            stats = await _send_schedule_reminders_locked(target_date, reason="manual")
+    except sqlite3.Error:
+        log.exception("Ошибка БД при поиске участников без графика на %s", target_date.isoformat())
+        await message.answer(
+            "Не удалось получить список участников без графика из-за ошибки базы данных. "
+            "Попробуй ещё раз чуть позже."
+        )
+        return
+    if stats["total"] == 0:
+        await message.answer(
+            f"У всех активных участников уже есть график на {format_date_ru(target_date)} — "
+            "напоминать некому."
+        )
+        return
     lines = [
         f"<b>Напоминания о графике на {format_date_ru(target_date)}</b>",
-        f"Без графика: <b>{len(members)}</b>",
-        f"Отправлено в ЛС: <b>{sent}</b>",
-        f"Не доставлено (заблокировали бота / нет диалога): <b>{blocked}</b>",
+        f"Без графика: <b>{stats['total']}</b>",
+        f"Отправлено в ЛС: <b>{stats['sent']}</b>",
+        f"Не доставлено (заблокировали бота / нет диалога): <b>{stats['blocked']}</b>",
     ]
-    if already:
+    if stats["already"]:
         lines.append(
-            f"Повторно не отправляли (уже была попытка в этот день): <b>{already}</b>"
+            f"Повторно не отправляли (уже была попытка в этот день): <b>{stats['already']}</b>"
         )
-    if failed:
-        lines.append(f"Ошибок отправки: <b>{failed}</b> (можно повторить позже)")
-    if blocked:
+    if stats["failed"]:
+        lines.append(
+            f"Ошибок отправки: <b>{stats['failed']}</b> (можно повторить позже)"
+        )
+    if stats["blocked"]:
         lines.append(
             "У недоступных участников бот не может открыть диалог первым — "
             "им нужно самим нажать /start в ЛС с ботом."
         )
     await message.answer("\n".join(lines))
+
+
+@dp.message(Command("schedule_remind_on"))
+async def cmd_schedule_remind_on(message: Message):
+    if not await admin_only(message):
+        return
+    try:
+        db.set_setting("schedule_remind_enabled", "1")
+        hour, minute = db.get_schedule_remind_time()
+    except sqlite3.Error:
+        log.exception("Ошибка БД в /schedule_remind_on")
+        await message.answer(
+            "Не удалось включить автонапоминание о графике из-за ошибки базы данных. "
+            "Попробуй ещё раз чуть позже."
+        )
+        return
+    reschedule_schedule_remind_job()
+    await message.answer(
+        "Автонапоминание о графике включено.\n"
+        f"Время: <b>{hour:02d}:{minute:02d} МСК</b>\n"
+        "Цель: <b>завтра</b>\n\n"
+        + _schedule_remind_logic_text()
+    )
+    try:
+        await startup_schedule_remind_if_needed()
+    except Exception:
+        log.exception("Ошибка отправки автонапоминания о графике после /schedule_remind_on")
+
+
+@dp.message(Command("schedule_remind_off"))
+async def cmd_schedule_remind_off(message: Message):
+    if not await admin_only(message):
+        return
+    try:
+        db.set_setting("schedule_remind_enabled", "0")
+    except sqlite3.Error:
+        log.exception("Ошибка БД в /schedule_remind_off")
+        await message.answer(
+            "Не удалось выключить автонапоминание о графике из-за ошибки базы данных. "
+            "Попробуй ещё раз чуть позже."
+        )
+        return
+    await message.answer(
+        "Автонапоминание о графике выключено. Ручной /schedule_remind продолжает работать."
+    )
+
+
+@dp.message(Command("schedule_remind_time"))
+async def cmd_schedule_remind_time(message: Message, command: CommandObject):
+    if not await admin_only(message):
+        return
+    parsed = parse_hhmm(command.args or "")
+    if not parsed:
+        try:
+            hour, minute = db.get_schedule_remind_time()
+        except sqlite3.Error:
+            hour, minute = (
+                SCHEDULE_REMINDER_HOUR_DEFAULT,
+                SCHEDULE_REMINDER_MINUTE_DEFAULT,
+            )
+        await message.answer(
+            "Использование: /schedule_remind_time HH:MM\n"
+            f"Например: /schedule_remind_time 12:00\n"
+            f"Сейчас: {hour:02d}:{minute:02d} МСК"
+        )
+        return
+    hour, minute = parsed
+    try:
+        db.set_setting("schedule_remind_time", f"{hour:02d}:{minute:02d}")
+    except sqlite3.Error:
+        log.exception("Ошибка БД в /schedule_remind_time")
+        await message.answer(
+            "Не удалось изменить время автонапоминания о графике из-за ошибки базы данных. "
+            "Попробуй ещё раз чуть позже."
+        )
+        return
+    reschedule_schedule_remind_job()
+    await message.answer(
+        f"Время автонапоминания о графике изменено: <b>{hour:02d}:{minute:02d} МСК</b>.\n\n"
+        + _schedule_remind_logic_text()
+    )
+    try:
+        await startup_schedule_remind_if_needed()
+    except Exception:
+        log.exception("Ошибка отправки автонапоминания о графике после /schedule_remind_time")
+
+
+@dp.message(Command("schedule_remind_status"))
+async def cmd_schedule_remind_status(message: Message):
+    if not await admin_only(message):
+        return
+    try:
+        enabled = db.schedule_remind_enabled()
+        hour, minute = db.get_schedule_remind_time()
+        last_date = db.get_setting("last_auto_schedule_remind_date")
+    except sqlite3.Error:
+        log.exception("Ошибка БД в /schedule_remind_status")
+        await message.answer(
+            "Не удалось получить статус автонапоминания о графике из-за ошибки базы данных. "
+            "Попробуй ещё раз чуть позже."
+        )
+        return
+    today = today_key()
+    if not enabled:
+        today_line = "сегодня автонапоминание не отправится (выключено)"
+    elif last_date == today:
+        today_line = "сегодня автонапоминание уже отработало"
+    else:
+        now = now_msk()
+        scheduled = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if now >= scheduled:
+            today_line = (
+                "сегодня ещё не отправлялось — отправится при включении/изменении "
+                "времени или перезапуске"
+            )
+        else:
+            today_line = f"сегодня ожидается в {hour:02d}:{minute:02d} МСК"
+    await message.answer(
+        "<b>Автонапоминание о графике</b>\n"
+        f"Статус: <b>{'включено' if enabled else 'выключено'}</b>\n"
+        f"Время: <b>{hour:02d}:{minute:02d} МСК</b>\n"
+        "Цель: <b>завтра</b>\n"
+        f"Сегодня: {today_line}\n\n"
+        + _schedule_remind_logic_text()
+    )
 
 
 @dp.message(Command("stats"))
@@ -6779,6 +7153,33 @@ def add_scheduler_jobs(sched: AsyncIOScheduler):
         max_instances=1,
         misfire_grace_time=3600,
     )
+    schedule_remind_hour, schedule_remind_minute = db.get_schedule_remind_time()
+    sched.add_job(
+        scheduled_schedule_remind,
+        CronTrigger(
+            hour=schedule_remind_hour,
+            minute=schedule_remind_minute,
+            timezone=TIMEZONE,
+        ),
+        id="daily_schedule_remind",
+        replace_existing=True,
+        coalesce=True,
+        max_instances=1,
+        misfire_grace_time=3600,
+    )
+    sched.add_job(
+        scheduled_membership_sync,
+        CronTrigger(
+            hour=MEMBERSHIP_SYNC_HOUR,
+            minute=MEMBERSHIP_SYNC_MINUTE,
+            timezone=TIMEZONE,
+        ),
+        id="daily_membership_sync",
+        replace_existing=True,
+        coalesce=True,
+        max_instances=1,
+        misfire_grace_time=3600,
+    )
     sched.add_job(
         scheduled_expiry_check,
         CronTrigger(hour=0, minute=0, second=5, timezone=TIMEZONE),
@@ -6817,6 +7218,10 @@ async def main():
         BotCommand(command="cancel", description="Отменить действие в личном кабинете"),
         BotCommand(command="schedule_report", description="Отчёт по графикам и опросу в отчётную группу"),
         BotCommand(command="schedule_remind", description="Напомнить в ЛС тем, у кого нет графика"),
+        BotCommand(command="schedule_remind_on", description="Включить автонапоминание о графике на завтра"),
+        BotCommand(command="schedule_remind_off", description="Выключить автонапоминание о графике"),
+        BotCommand(command="schedule_remind_time", description="Время автонапоминания о графике (HH:MM)"),
+        BotCommand(command="schedule_remind_status", description="Статус автонапоминания о графике"),
         BotCommand(command="report_on", description="Включить ежедневный автоотчёт на завтра"),
         BotCommand(command="report_off", description="Выключить ежедневный автоотчёт"),
         BotCommand(command="report_time", description="Время автоотчёта на завтра (HH:MM)"),
@@ -6875,6 +7280,18 @@ async def main():
         minute,
     )
     log.info("Schedule expiry job: daily at 00:00:05 Europe/Moscow + startup catch-up")
+    schedule_remind_hour, schedule_remind_minute = db.get_schedule_remind_time()
+    log.info(
+        "Auto schedule reminder: enabled=%s, time=%02d:%02d Europe/Moscow",
+        db.schedule_remind_enabled(),
+        schedule_remind_hour,
+        schedule_remind_minute,
+    )
+    log.info(
+        "Automatic membership sync: daily at %02d:%02d Europe/Moscow + startup catch-up",
+        MEMBERSHIP_SYNC_HOUR,
+        MEMBERSHIP_SYNC_MINUTE,
+    )
     report_hour, report_minute = db.get_report_time()
     log.info(
         "Auto report: enabled=%s, time=%02d:%02d Europe/Moscow",
@@ -6893,6 +7310,14 @@ async def main():
             await startup_backup_if_needed()
         except Exception:
             log.exception("Ошибка стартовой проверки резервных копий")
+        try:
+            await startup_membership_sync_if_needed()
+        except Exception:
+            log.exception("Ошибка стартовой проверки сверки состава")
+        try:
+            await startup_schedule_remind_if_needed()
+        except Exception:
+            log.exception("Ошибка стартовой проверки автонапоминания о графике")
         try:
             await startup_report_if_needed()
         except Exception:

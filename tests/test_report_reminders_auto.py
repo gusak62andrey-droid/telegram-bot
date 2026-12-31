@@ -3,7 +3,7 @@ from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
-from aiogram.enums import ChatType
+from aiogram.enums import ChatMemberStatus, ChatType
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 
 import main
@@ -300,6 +300,176 @@ def test_purge_user_removes_schedule_reminders(use_db):
 
 
 # ---------------------------------------------------------------------------
+# Автонапоминание о графике по расписанию
+# ---------------------------------------------------------------------------
+
+
+async def test_auto_schedule_remind_disabled_default_then_tomorrow_dedupe_and_retry(
+    use_db, monkeypatch
+):
+    db = use_db
+    now = msk(2026, 12, 30, 12, 0)
+    monkeypatch.setattr(main, "now_msk", lambda: now)
+    fake = FakeBot()
+    monkeypatch.setattr(main, "bot", fake)
+
+    tomorrow = date(2026, 12, 31)
+    base_now = msk(2026, 12, 29, 9, 0)
+    db.register_telegram_user(3401, "one", "Первый", None)
+    db.register_telegram_user(3402, "scheduled", "С графиком", None)
+    db.replace_schedule(
+        3402, [ParsedScheduleEntry(tomorrow, "22:00", None)], now=base_now
+    )
+    db.register_telegram_user(3403, "absent", "Отсутствует", None)
+    db.record_run(
+        "2026-12-30",
+        "scheduled",
+        700,
+        "poll-rem",
+        ["Беру выходной", "Буду ровно в 19:00"],
+    )
+    db.record_vote("poll-rem", 3403, "absent", "Отсутствует", [0])
+    db.register_telegram_user(3404, "excluded", "Исключённый", None)
+    db.exclude_target(user_id=3404, username="excluded")
+    db.register_telegram_user(3405, "left", "Ушедший", None)
+    db.deactivate_member(3405, source="chat_member", action="member_leave")
+    db.register_telegram_user(3406, "blocked", "Заблокировал", None)
+    db.register_telegram_user(3407, "flaky", "Временная ошибка", None)
+
+    fake.plan(
+        3406,
+        TelegramForbiddenError(method=None, message="Forbidden: bot was blocked by the user"),
+    )
+    fake.plan(3407, RuntimeError("temporary network error"))
+
+    # По умолчанию автонапоминание выключено, время 12:00.
+    assert db.schedule_remind_enabled() is False
+    assert db.get_schedule_remind_time() == (12, 0)
+    assert await main.scheduled_schedule_remind("scheduled") is False
+    assert fake.sent_messages() == []
+
+    db.set_setting("schedule_remind_enabled", "1")
+    assert await main.scheduled_schedule_remind("scheduled") is True
+    assert len(fake.sent_messages(3401)) == 1
+    assert "31.12.2026" in fake.sent_messages(3401)[0]["text"]
+    assert len(fake.sent_messages(3406)) == 1
+    assert len(fake.sent_messages(3407)) == 1
+    for skipped in (3402, 3403, 3404, 3405):
+        assert fake.sent_messages(skipped) == []
+    # Из-за временной ошибки день не закрыт — повтор подхватит только failed.
+    assert db.get_setting("last_auto_schedule_remind_date") is None
+
+    assert await main.scheduled_schedule_remind("startup") is True
+    assert len(fake.sent_messages(3401)) == 1
+    assert len(fake.sent_messages(3406)) == 1
+    assert len(fake.sent_messages(3407)) == 2
+    assert db.get_setting("last_auto_schedule_remind_date") == "2026-12-30"
+
+    # После успешного завершения повторно в тот же день не запускается.
+    assert await main.scheduled_schedule_remind("startup") is False
+    assert len(fake.sent_messages(3407)) == 2
+
+
+async def test_startup_schedule_remind_catchup_time_checks(use_db, monkeypatch):
+    db = use_db
+    db.register_telegram_user(3411, "nosched", "Без графика", None)
+    now = msk(2026, 12, 30, 11, 0)
+    monkeypatch.setattr(main, "now_msk", lambda: now)
+    fake = FakeBot()
+    monkeypatch.setattr(main, "bot", fake)
+
+    assert await main.startup_schedule_remind_if_needed() is False
+    db.set_setting("schedule_remind_enabled", "1")
+    assert await main.startup_schedule_remind_if_needed() is False
+    assert fake.sent_messages() == []
+
+    now = msk(2026, 12, 30, 12, 5)
+    monkeypatch.setattr(main, "now_msk", lambda: now)
+    assert await main.startup_schedule_remind_if_needed() is True
+    assert len(fake.sent_messages(3411)) == 1
+    assert "31.12.2026" in fake.sent_messages(3411)[0]["text"]
+    assert await main.startup_schedule_remind_if_needed() is False
+    assert await main.scheduled_schedule_remind() is False
+    assert len(fake.sent_messages(3411)) == 1
+
+
+async def test_schedule_remind_commands_status_reschedule_and_catchup_on_enable(
+    use_db, monkeypatch
+):
+    db = use_db
+    now = msk(2026, 12, 30, 11, 0)
+    monkeypatch.setattr(main, "now_msk", lambda: now)
+    fake = FakeBot()
+    monkeypatch.setattr(main, "bot", fake)
+    scheduler = FakeScheduler()
+    monkeypatch.setattr(main, "scheduler", scheduler)
+
+    async def fake_is_admin(uid, chat_id):
+        return uid == 900
+
+    monkeypatch.setattr(main, "is_chat_admin", fake_is_admin)
+
+    tomorrow = date(2026, 12, 31)
+    base_now = msk(2026, 12, 29, 9, 0)
+    db.register_telegram_user(3421, "nosched", "Без графика", None)
+    db.register_telegram_user(900, "admin", "Админ", None)
+    db.replace_schedule(
+        900, [ParsedScheduleEntry(tomorrow, "22:00", None)], now=base_now
+    )
+
+    msg, _ = admin_message("/schedule_remind_status")
+    await main.cmd_schedule_remind_status(msg)
+    assert "Статус: <b>выключено</b>" in msg.last_text
+    assert "12:00" in msg.last_text and "завтра" in msg.last_text
+
+    # Включение до 12:00 планирует задание, но не отправляет сейчас.
+    msg, _ = admin_message("/schedule_remind_on")
+    await main.cmd_schedule_remind_on(msg)
+    assert db.schedule_remind_enabled() is True
+    assert "Автонапоминание о графике включено" in msg.last_text
+    assert "12:00" in msg.last_text and "завтра" in msg.last_text
+    assert str(scheduler.jobs["daily_schedule_remind"]["trigger"]) == "cron[hour='12', minute='0']"
+    assert fake.sent_messages(3421) == []
+
+    # Неверное время не меняет настройку.
+    msg, cmd = admin_message("/schedule_remind_time", args="25:99")
+    await main.cmd_schedule_remind_time(msg, cmd)
+    assert "Использование: /schedule_remind_time HH:MM" in msg.last_text
+    assert db.get_schedule_remind_time() == (12, 0)
+
+    # Переставили время на уже прошедшее сегодня — догоняем один раз.
+    msg, cmd = admin_message("/schedule_remind_time", args="10:30")
+    await main.cmd_schedule_remind_time(msg, cmd)
+    assert db.get_schedule_remind_time() == (10, 30)
+    assert "10:30" in msg.last_text
+    assert str(scheduler.jobs["daily_schedule_remind"]["trigger"]) == "cron[hour='10', minute='30']"
+    assert len(fake.sent_messages(3421)) == 1
+    assert db.get_setting("last_auto_schedule_remind_date") == "2026-12-30"
+
+    # Статус видит, что сегодня уже отработало.
+    msg, _ = admin_message("/schedule_remind_status")
+    await main.cmd_schedule_remind_status(msg)
+    assert "Статус: <b>включено</b>" in msg.last_text
+    assert "сегодня автонапоминание уже отработало" in msg.last_text
+    assert "Цель: <b>завтра</b>" in msg.last_text
+
+    # Повторное включение не создаёт дубль.
+    msg, _ = admin_message("/schedule_remind_on")
+    await main.cmd_schedule_remind_on(msg)
+    assert len(fake.sent_messages(3421)) == 1
+
+    # Выключение сохраняется, ручной /schedule_remind не затрагивается.
+    msg, _ = admin_message("/schedule_remind_off")
+    await main.cmd_schedule_remind_off(msg)
+    assert db.schedule_remind_enabled() is False
+    assert "Автонапоминание о графике выключено" in msg.last_text
+    msg, _ = admin_message("/schedule_remind_status")
+    await main.cmd_schedule_remind_status(msg)
+    assert "Статус: <b>выключено</b>" in msg.last_text
+    assert "сегодня автонапоминание не отправится (выключено)" in msg.last_text
+
+
+# ---------------------------------------------------------------------------
 # Автоотчёт по расписанию
 # ---------------------------------------------------------------------------
 
@@ -577,3 +747,80 @@ async def test_report_commands_admin_only(use_db, monkeypatch):
     await main.cmd_report_time(msg2, cmd2)
     assert db.get_report_time() == (17, 15)
     assert "17:15" in msg2.last_text
+
+
+# ---------------------------------------------------------------------------
+# Автоматическая сверка состава основной группы
+# ---------------------------------------------------------------------------
+
+
+async def test_scheduled_membership_sync_deactivates_left_and_keeps_others(
+    use_db, monkeypatch
+):
+    db = use_db
+    now = msk(2026, 12, 30, 11, 0)
+    monkeypatch.setattr(main, "now_msk", lambda: now)
+    fake = FakeBot()
+    monkeypatch.setattr(main, "bot", fake)
+
+    base_now = msk(2026, 12, 29, 9, 0)
+    db.register_telegram_user(3501, "stay", "Остаётся", None)
+    fake.chat_members[(CHAT_ID, 3501)] = SimpleNamespace(status=ChatMemberStatus.MEMBER)
+    db.register_telegram_user(3502, "left", "Ушедший", None)
+    db.replace_schedule(
+        3502, [ParsedScheduleEntry(date(2026, 12, 31), "22:00", None)], now=base_now
+    )
+    fake.chat_members[(CHAT_ID, 3502)] = SimpleNamespace(status=ChatMemberStatus.LEFT)
+    db.register_telegram_user(3503, "timeout", "Ошибка API", None)
+    fake.chat_members[(CHAT_ID, 3503)] = RuntimeError("telegram timeout")
+    db.register_telegram_user(3504, "restricted", "Ограниченный", None)
+    fake.chat_members[(CHAT_ID, 3504)] = SimpleNamespace(
+        status=ChatMemberStatus.RESTRICTED, is_member=True
+    )
+
+    assert await main.scheduled_membership_sync("scheduled") is True
+    assert db.get_member(3501)["active"] == 1
+    assert db.get_member(3502)["active"] == 0
+    assert len(db.get_schedule(3502)) == 1
+    assert db.get_member(3503)["active"] == 1
+    assert db.get_member(3504)["active"] == 1
+    assert db.get_setting("last_membership_sync_date") == "2026-12-30"
+    history = db.get_action_history(user_id=3502)
+    assert any(
+        a["action"] == "member_leave" and "Автоматическая сверка состава" in a["details"]
+        for a in history
+    )
+
+    # В тот же день повторно через Telegram не проверяем.
+    fake.chat_members[(CHAT_ID, 3501)] = SimpleNamespace(status=ChatMemberStatus.LEFT)
+    assert await main.scheduled_membership_sync("startup") is False
+    assert db.get_member(3501)["active"] == 1
+
+    # На следующий день сверка снова выполняется и убирает вышедшего.
+    now = msk(2026, 12, 31, 11, 0)
+    monkeypatch.setattr(main, "now_msk", lambda: now)
+    assert await main.scheduled_membership_sync("scheduled") is True
+    assert db.get_member(3501)["active"] == 0
+    assert db.get_setting("last_membership_sync_date") == "2026-12-31"
+
+
+async def test_startup_membership_sync_catchup_time_checks(use_db, monkeypatch):
+    db = use_db
+    now = msk(2026, 12, 30, 10, 0)
+    monkeypatch.setattr(main, "now_msk", lambda: now)
+    fake = FakeBot()
+    monkeypatch.setattr(main, "bot", fake)
+    db.register_telegram_user(3511, "left", "Ушедший", None)
+    fake.chat_members[(CHAT_ID, 3511)] = SimpleNamespace(status=ChatMemberStatus.LEFT)
+
+    # До 11:00 стартовая сверка не запускается.
+    assert await main.startup_membership_sync_if_needed() is False
+    assert db.get_member(3511)["active"] == 1
+
+    # После 11:00 догоняет один раз.
+    now = msk(2026, 12, 30, 11, 5)
+    monkeypatch.setattr(main, "now_msk", lambda: now)
+    assert await main.startup_membership_sync_if_needed() is True
+    assert db.get_member(3511)["active"] == 0
+    assert await main.startup_membership_sync_if_needed() is False
+    assert await main.scheduled_membership_sync() is False
