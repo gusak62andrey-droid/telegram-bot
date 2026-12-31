@@ -389,6 +389,81 @@ def test_build_schedule_report_poll_fallback_empty_skipped_and_no_poll(use_db):
     assert "опрос на эту дату не найден" in text4
 
 
+def test_build_schedule_report_hides_schedule_for_absence_votes(use_db):
+    db = use_db
+    now = msk(2026, 12, 26, 9, 0)
+    options = [
+        "Могу быть раньше (указать во сколько)",
+        "Беру выходной(семья, друзья, обстоятельства)",
+        "Не смогу быть(работа, учёба, проблемы)",
+        "Приду под конец графика в 22:00-23:00",
+        "Буду в 21:00. Сильно задерживаюсь",
+        "Опоздаю на час. Буду в 20:00",
+        "Буду ровно в 19:00",
+    ]
+    db.record_run("2026-12-26", "scheduled", 700, "poll-abs", options)
+
+    # Взял выходной, но график до 23:00 — в блоке графиков его быть не должно.
+    db.register_telegram_user(2301, "rest", "Отдыхающий", None)
+    db.replace_schedule(2301, entries(((2026, 12, 27), "23:00", "был график")), now=now)
+    db.record_vote("poll-abs", 2301, "rest", "Отдыхающий", [1])
+
+    # Не сможет быть и графика нет — не показываем в «Без графика» и не напоминаем.
+    db.register_telegram_user(2302, "absent", "НеСможет", None)
+    db.record_vote("poll-abs", 2302, "absent", "НеСможет", [2])
+
+    # Обычный голос (не отсутствие) график не скрывает.
+    db.register_telegram_user(2303, "late", "Опоздавший", None)
+    db.replace_schedule(2303, entries(((2026, 12, 27), "23:00", None)), now=now)
+    db.record_vote("poll-abs", 2303, "late", "Опоздавший", [4])
+
+    # Активный без графика и без голоса остаётся в «Без графика».
+    db.register_telegram_user(2304, "nosched", "БезГрафика", None)
+
+    text = "\n".join(main.build_schedule_report(db, D(2026, 12, 27)))
+    schedule_part = text.split("Без графика", 1)[0]
+    no_schedule_part = text.split("Без графика", 1)[1].split("Опрос на", 1)[0]
+    poll_part = text.split("Опрос на 27.12.2026", 1)[1].split("Не проголосовали</b>", 1)[0]
+
+    assert "Отдыхающий (@rest)" not in schedule_part
+    assert "Опоздавший (@late)" in schedule_part
+    assert "до 23:00" in schedule_part
+    assert "Отдыхающий (@rest)" in poll_part
+    assert "НеСможет (@absent)" in poll_part
+    assert "Беру выходной" in poll_part and "Не смогу быть" in poll_part
+    assert "НеСможет (@absent)" not in no_schedule_part
+    assert "БезГрафика (@nosched)" in no_schedule_part
+
+    # В список напоминаний о графике проголосовавшие за отсутствие не попадают.
+    no_schedule_ids = {m["user_id"] for m in main._no_schedule_members(db, D(2026, 12, 27))}
+    assert 2302 not in no_schedule_ids and 2301 not in no_schedule_ids
+    assert 2304 in no_schedule_ids
+
+    # CSV-отчёт использует те же правила.
+    csv_rows = [
+        line.split(";")
+        for line in main.build_report_csv(db, D(2026, 12, 27))
+        .decode("utf-8-sig")
+        .splitlines()[1:]
+    ]
+    assert not any(
+        row[0] == "27.12.2026" and row[1] == "График" and row[3] == "rest"
+        for row in csv_rows
+    )
+    assert any(
+        row[0] == "27.12.2026" and row[1] == "График" and row[3] == "late"
+        for row in csv_rows
+    )
+    assert not any(
+        row[0] == "27.12.2026" and row[1] == "Без графика" and row[3] == "absent"
+        for row in csv_rows
+    )
+    assert any(
+        row[0] == "27.12.2026" and row[1] == "Опрос" and row[3] == "rest"
+        for row in csv_rows
+    )
+
+
 def test_build_schedule_report_poll_only_excluded_and_chunking(use_db):
     db = use_db
     db.record_run("2026-12-26", "scheduled", 700, "poll-excluded", ["Буду", "Не буду"])

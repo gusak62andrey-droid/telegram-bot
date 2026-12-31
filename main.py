@@ -2949,14 +2949,57 @@ def _vote_option_label(raw: Any, options: list[str]) -> tuple[Optional[int], str
     return index, f"Вариант {index + 1}"
 
 
+ABSENCE_OPTION_MARKERS = (
+    "выходн",
+    "не смогу",
+    "не буду",
+    "не приду",
+    "меня не будет",
+    "отсутств",
+)
+
+
+def is_absence_vote_option(option_text: Any) -> bool:
+    """Вариант опроса означает, что участника не будет на сборе."""
+    text = str(option_text or "").strip().lower().replace("ё", "е")
+    return any(marker in text for marker in ABSENCE_OPTION_MARKERS)
+
+
+def _poll_absence_voter_ids(db_obj: Database, target_date: date) -> set[int]:
+    """Кто проголосовал в опросе на дату за отсутствие (выходной/не сможет быть)."""
+    run_date = (target_date - timedelta(days=1)).isoformat()
+    run = db_obj.get_run(run_date)
+    kind = _row_get(run, "kind")
+    poll_id = _row_get(run, "poll_id")
+    if run is None or kind == "skipped" or not poll_id:
+        return set()
+    options = _poll_options_for_run(db_obj, run)
+    absent_ids: set[int] = set()
+    for row in db_obj.get_poll_votes_with_members(poll_id):
+        _, label = _vote_option_label(row["option_ids"], options)
+        if is_absence_vote_option(label):
+            try:
+                absent_ids.add(int(row["user_id"]))
+            except (TypeError, ValueError):
+                continue
+    return absent_ids
+
+
 def _scheduled_report_rows(db_obj: Database, target_date: date) -> list[Any]:
-    """Активные неисключённые участники с графиком на дату, как в отчёте."""
+    """Активные неисключённые участники с графиком на дату, как в отчёте.
+
+    Если участник в опросе на эту дату выбрал «Беру выходной» / «Не смогу быть»
+    (или аналогичный вариант отсутствия), его график в отчёте не показывается.
+    """
+    absent_ids = _poll_absence_voter_ids(db_obj, target_date)
     rows = db_obj.get_schedule_rows_for_date(target_date.isoformat())
     items = []
     for row in rows:
         if not row["member_active"]:
             continue
         if db_obj.is_excluded(row["user_id"], row["username"]):
+            continue
+        if row["user_id"] in absent_ids:
             continue
         items.append(row)
     items.sort(
@@ -2970,7 +3013,12 @@ def _scheduled_report_rows(db_obj: Database, target_date: date) -> list[Any]:
 
 
 def _no_schedule_members(db_obj: Database, target_date: date) -> list[Any]:
-    """Активные неисключённые участники с Telegram ID без графика на дату."""
+    """Активные неисключённые участники с Telegram ID без графика на дату.
+
+    Проголосовавших за отсутствие не показываем и не просим у них график:
+    они уже сообщили, что их не будет.
+    """
+    absent_ids = _poll_absence_voter_ids(db_obj, target_date)
     rows = db_obj.get_schedule_rows_for_date(target_date.isoformat())
     scheduled_ids = {row["user_id"] for row in rows if row["user_id"] is not None}
     members: list[Any] = []
@@ -2981,6 +3029,8 @@ def _no_schedule_members(db_obj: Database, target_date: date) -> list[Any]:
         if db_obj.is_excluded(uid, member["username"]):
             continue
         if uid in scheduled_ids:
+            continue
+        if uid in absent_ids:
             continue
         members.append(member)
     members.sort(
@@ -3161,7 +3211,9 @@ def build_schedule_report(db_obj: Database, target_date: date) -> list[str]:
     """Отчёт для второй группы: графики на дату и результаты опроса на эту дату.
 
     В блок графиков попадают только активные, не исключённые участники,
-    у которых есть график на выбранную дату. В блок опроса — активные,
+    у которых есть график на выбранную дату. Если участник в опросе на эту дату
+    выбрал вариант отсутствия («Беру выходной», «Не смогу быть» и т.п.), его график
+    скрывается, а сам он не попадает в «Без графика». В блок опроса — активные,
     не исключённые участники, проголосовавшие в опросе, опубликованном накануне
     (опрос всегда публикуется на следующую дату).
     """
@@ -5978,7 +6030,9 @@ def _report_logic_text() -> str:
         "Логика автоотчёта: каждый день в заданное время бот публикует в отчётную группу "
         "отчёт на завтра — то же самое, что /schedule_report завтра: графики на завтра, "
         "блок «Без графика» на завтра и результаты сегодняшнего опроса, если он уже "
-        "опубликован (включая список не проголосовавших). Если сегодня автоотчёт уже "
+        "опубликован (включая список не проголосовавших). Если участник проголосовал "
+        "за отсутствие («Беру выходной», «Не смогу быть» и т.п.), его график на эту дату "
+        "скрывается, а сам он не попадает в «Без графика». Если сегодня автоотчёт уже "
         "отправлялся, повторно он не уйдёт."
     )
 
