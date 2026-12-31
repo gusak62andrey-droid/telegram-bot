@@ -3844,6 +3844,20 @@ def is_chat_member_active(chat_member: Any) -> bool:
     return False
 
 
+async def _member_is_in_main_group(user_id: int) -> Optional[bool]:
+    """Проверяет текущее членство в основной группе; None — Telegram недоступен."""
+    try:
+        chat_member = await bot.get_chat_member(CHAT_ID, user_id)
+    except Exception as exc:
+        log.warning(
+            "Не удалось проверить членство user_id=%s в основной группе: %s",
+            user_id,
+            redact_token(exc),
+        )
+        return None
+    return is_chat_member_active(chat_member)
+
+
 def mention_token(username, user_id, first_name):
     if username:
         return f"@{html.escape(username)}"
@@ -6421,6 +6435,25 @@ async def on_group_message(message: Message):
     user = message.from_user
     if user and not user.is_bot:
         try:
+            member = db.get_member(user.id)
+            if member is not None and not member["active"]:
+                # События выхода и старое сообщение могут прийти одновременно.
+                # Не возвращаем в отчёты ушедшего участника по устаревшему апдейту:
+                # сначала сверяемся с актуальным составом группы.
+                confirmed = await _member_is_in_main_group(user.id)
+                if confirmed is not True:
+                    db.sync_profile(
+                        user.id,
+                        user.username,
+                        user.first_name,
+                        getattr(user, "last_name", None),
+                    )
+                    log.info(
+                        "Group message ignored for inactive user_id=%s (member=%s)",
+                        user.id,
+                        confirmed,
+                    )
+                    return
             db.register_telegram_user(
                 user.id,
                 user.username,
@@ -6439,14 +6472,28 @@ async def on_poll_answer(answer: PollAnswer):
     if not user or user.is_bot:
         return
     try:
-        db.register_telegram_user(
-            user.id,
-            user.username,
-            user.first_name,
-            getattr(user, "last_name", None),
-            make_active=True,
-            source="poll_answer",
-        )
+        member = db.get_member(user.id)
+        make_active = True
+        if member is not None and not member["active"]:
+            confirmed = await _member_is_in_main_group(user.id)
+            make_active = confirmed is True
+        if make_active:
+            db.register_telegram_user(
+                user.id,
+                user.username,
+                user.first_name,
+                getattr(user, "last_name", None),
+                make_active=True,
+                source="poll_answer",
+            )
+        else:
+            # Голос всё равно сохраняем, но ушедшего участника не реактивируем.
+            db.sync_profile(
+                user.id,
+                user.username,
+                user.first_name,
+                getattr(user, "last_name", None),
+            )
         if answer.option_ids:
             db.record_vote(
                 answer.poll_id,

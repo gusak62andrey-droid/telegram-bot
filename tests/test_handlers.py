@@ -662,6 +662,56 @@ async def test_group_message_registers_member_once(use_db):
     assert [a["action"] for a in db.get_action_history(user_id=701)] == ["member_join"]
 
 
+async def test_group_message_does_not_reactivate_left_member_from_stale_update(use_db, monkeypatch):
+    db = use_db
+    fake = FakeBot()
+    monkeypatch.setattr(main, "bot", fake)
+    user = FakeUser(705, "left_user", "Ушедший")
+    db.register_telegram_user(705, user.username, user.first_name, user.last_name)
+    db.deactivate_member(705, source="chat_member", action="member_leave")
+    fake.chat_members[(CHAT_ID, 705)] = SimpleNamespace(status=ChatMemberStatus.LEFT)
+    msg = FakeMessage(text="старое сообщение", user=user, chat=FakeChat(CHAT_ID, ChatType.SUPERGROUP))
+
+    await main.on_group_message(msg)
+    assert db.get_member(705)["active"] == 0
+
+    # Временная ошибка Telegram тоже не должна реактивировать участника.
+    fake.chat_members[(CHAT_ID, 705)] = RuntimeError("telegram timeout")
+    await main.on_group_message(msg)
+    assert db.get_member(705)["active"] == 0
+
+    # Реальный возврат в группу подтверждается и снова делает участника активным.
+    fake.chat_members[(CHAT_ID, 705)] = SimpleNamespace(status=ChatMemberStatus.MEMBER)
+    await main.on_group_message(msg)
+    assert db.get_member(705)["active"] == 1
+    actions = [a["action"] for a in db.get_action_history(user_id=705, limit=10)]
+    assert actions.count("member_return") == 1
+
+
+async def test_poll_answer_from_left_member_records_vote_but_does_not_reactivate(
+    use_db, monkeypatch
+):
+    db = use_db
+    fake = FakeBot()
+    monkeypatch.setattr(main, "bot", fake)
+    user = FakeUser(802, "left_voter", "Ушедший из группы")
+    db.register_telegram_user(802, user.username, user.first_name, user.last_name)
+    db.deactivate_member(802, source="chat_member", action="member_leave")
+    fake.chat_members[(CHAT_ID, 802)] = SimpleNamespace(status=ChatMemberStatus.LEFT)
+
+    await main.on_poll_answer(
+        SimpleNamespace(poll_id="poll-left", option_ids=[1], user=user)
+    )
+    assert db.get_member(802)["active"] == 0
+    assert db.get_voter_ids("poll-left") == {802}
+
+    fake.chat_members[(CHAT_ID, 802)] = SimpleNamespace(status=ChatMemberStatus.MEMBER)
+    await main.on_poll_answer(
+        SimpleNamespace(poll_id="poll-left", option_ids=[0], user=user)
+    )
+    assert db.get_member(802)["active"] == 1
+
+
 async def test_chat_member_join_leave_return_and_ignore(use_db):
     db = use_db
     user = FakeUser(702, "member_user", "Участник")
